@@ -31,50 +31,6 @@ O **Nexus Launcher** (*Nexus Game Hub*) é um launcher e centralizador local de 
 
 ---
 
-## Estrutura do Projeto
-
-```text
-nexus-game-hub-rust/
-├── src/
-│   ├── main.rs                 # Janela Dioxus Desktop, protocolo nexus.localhost, System Tray, instância única e testes
-│   ├── backend.rs              # Operações da biblioteca, capas e configurações em processo único
-│   ├── covers.rs               # Busca online (MS Store / Steam / SteamGridDB opcional), cache e capas manuais
-│   ├── disks.rs                # Detecção nativa de SSDs/HDs via Win32
-│   ├── events.rs               # Barramento de eventos entre threads e UI reativa
-│   ├── format.rs               # Formatação de tempo, bytes, datas e URLs locais
-│   ├── icon_extract.rs         # Extração de ícones de .exe e inspeção de imagens
-│   ├── launcher.rs             # Lançamento de jogos, Explorer e inicialização com o Windows
-│   ├── models.rs               # Estruturas de dados e sanitização de configurações
-│   ├── scanner.rs              # Scanner multi-plataforma de jogos instalados
-│   ├── storage.rs              # Persistência JSON atômica em %APPDATA%\NexusGameHub
-│   ├── theme_engine.rs         # Motor dinâmico de temas em Rust + leitura AppsUseLightTheme
-│   ├── tracker.rs              # Contador contínuo de tempo de jogo em segundo plano
-│   └── ui/                     # Componentes e telas 100% Rust (RSX)
-│       ├── app.rs
-│       ├── sidebar.rs
-│       ├── topbar.rs
-│       ├── home_view.rs
-│       ├── library_view.rs
-│       ├── installed_view.rs
-│       ├── favorites_view.rs
-│       ├── settings_view.rs
-│       ├── add_game_modal.rs
-│       ├── game_detail_drawer.rs
-│       ├── game_artwork.rs
-│       ├── nexus_logo.rs
-│       └── icons.rs
-├── assets/
-│   ├── fonts/                  # Fontes variáveis offline (.woff2)
-│   ├── icons/                  # Ícones Windows (.ico / .png)
-│   └── styles/                 # Design system Liquid Glass (liquid-glass.css)
-├── scripts/                    # Scripts auxiliares de build, auditoria e testes
-├── build.rs                    # Embutimento do ícone Windows no executável
-├── Cargo.toml
-└── Cargo.lock
-```
-
----
-
 ## Build e Desenvolvimento (Windows)
 
 ### Pré-requisitos
