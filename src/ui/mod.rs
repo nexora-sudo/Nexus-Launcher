@@ -1,0 +1,13 @@
+pub mod add_game_modal;
+pub mod app;
+pub mod favorites_view;
+pub mod game_artwork;
+pub mod game_detail_drawer;
+pub mod home_view;
+pub mod icons;
+pub mod installed_view;
+pub mod library_view;
+pub mod nexus_logo;
+pub mod settings_view;
+pub mod sidebar;
+pub mod topbar;
