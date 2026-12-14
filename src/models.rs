@@ -231,6 +231,15 @@ pub struct AppSettings {
     /// Optional user-provided SteamGridDB API key stored strictly locally (never sent to frontend logs/bundles)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub steamgriddb_api_key: Option<String>,
+    /// Automatically check GitHub Releases every 24 hours
+    #[serde(default = "default_true")]
+    pub auto_check_updates: bool,
+    /// RFC3339 timestamp of the last successful GitHub Releases check
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_update_check_at: Option<String>,
+    /// Optional version tag the user chose to skip prompting for
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skipped_update_version: Option<String>,
 }
 
 fn default_true() -> bool {
@@ -259,6 +268,9 @@ impl Default for AppSettings {
             language: "pt-BR".to_string(),
             interface: InterfaceSettings::default(),
             steamgriddb_api_key: None,
+            auto_check_updates: true,
+            last_update_check_at: None,
+            skipped_update_version: None,
         }
     }
 }

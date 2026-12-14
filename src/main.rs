@@ -15,6 +15,7 @@ pub mod storage;
 pub mod theme_engine;
 pub mod tracker;
 pub mod ui;
+pub mod updater;
 
 use backend::NexusBackend;
 use chrono::Utc;
@@ -258,6 +259,9 @@ fn main() {
     if auto_fetch_covers {
         covers::spawn_background_cover_sync(events.clone(), Arc::clone(&backend.state), false);
     }
+
+    // Start background 24-hour GitHub Releases update checker
+    updater::spawn_background_update_checker(events.clone(), Arc::clone(&backend.state));
 
     let icon_rgba = decode_app_icon_rgba();
     let _tray_guard = setup_system_tray(events.clone(), icon_rgba.clone());
@@ -560,5 +564,51 @@ mod tests {
 
         std::env::remove_var("NEXUS_DATA_DIR");
         let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_updater_semver_24h_interval_and_github_check() {
+        use chrono::Duration as ChronoDuration;
+
+        // 1. SemVer parsing & comparison
+        assert_eq!(updater::parse_semver("v1.3.0"), Some((1, 3, 0)));
+        assert_eq!(updater::parse_semver("1.4"), Some((1, 4, 0)));
+        assert_eq!(updater::parse_semver("v2.0.1-beta.1"), Some((2, 0, 1)));
+        assert!(updater::is_newer_version("1.3.0", "v1.4.0"));
+        assert!(updater::is_newer_version("1.3.0", "1.3.1"));
+        assert!(!updater::is_newer_version("1.3.0", "v1.3.0"));
+        assert!(!updater::is_newer_version("1.3.0", "v1.2.0"));
+
+        // 2. 24-hour check interval verification
+        let now = Utc::now();
+        assert!(updater::should_check_now(None, now));
+        let twenty_hours_ago = (now - ChronoDuration::hours(20)).to_rfc3339();
+        assert!(!updater::should_check_now(Some(&twenty_hours_ago), now));
+        let twenty_five_hours_ago = (now - ChronoDuration::hours(25)).to_rfc3339();
+        assert!(updater::should_check_now(Some(&twenty_five_hours_ago), now));
+
+        // 3. Real GitHub Releases endpoint check (current 1.3.0 >= latest 1.2.0 -> UpToDate)
+        let outcome = updater::check_github_latest_release()
+            .expect("Consulta à API pública do GitHub Releases deve funcionar");
+        println!("[TEST UPDATER] GitHub check result: {:?}", outcome);
+        match outcome {
+            updater::UpdateCheckOutcome::UpToDate { current_version, latest_version } => {
+                assert_eq!(current_version, "v1.3.0");
+                assert!(!latest_version.is_empty());
+            }
+            updater::UpdateCheckOutcome::UpdateAvailable(info) => {
+                assert!(updater::is_newer_version("1.3.0", &info.latest_version));
+            }
+        }
+
+        // 4. Debug simulated update payload check (when compiled with debug-updater)
+        #[cfg(feature = "debug-updater")]
+        {
+            let sim = updater::build_simulated_update();
+            assert!(sim.is_simulated);
+            assert!(updater::is_newer_version(&sim.current_version, &sim.latest_version));
+            assert!(!sim.changelog.is_empty());
+            assert!(sim.download_url.is_some());
+        }
     }
 }

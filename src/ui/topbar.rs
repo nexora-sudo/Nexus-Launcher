@@ -19,6 +19,7 @@ pub fn TopBar(
     on_close_window: EventHandler<()>,
     running_games: Vec<Game>,
     last_scan_at: Option<String>,
+    on_simulate_update: Option<EventHandler<()>>,
 ) -> Element {
     let mut activity_open = use_signal(|| false);
 
@@ -89,6 +90,21 @@ pub fn TopBar(
                             Icon { name: "refresh", size: 12, class: "spin".to_string() }
                             span { "Capas {prog.completed}/{prog.total}" }
                         }
+                    }
+                }
+
+                if cfg!(feature = "debug-updater") {
+                    button {
+                        r#type: "button",
+                        class: "glass-btn debug-sim-btn",
+                        title: "Simular uma nova atualização do GitHub (build Debug)",
+                        onclick: move |_| {
+                            if let Some(ref handler) = on_simulate_update {
+                                handler.call(());
+                            }
+                        },
+                        Icon { name: "flask", size: 14 }
+                        span { "Simular Update" }
                     }
                 }
 

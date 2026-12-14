@@ -205,6 +205,18 @@ pub fn open_in_explorer(path: &str) -> Result<(), String> {
     Ok(())
 }
 
+pub fn open_url(url: &str) -> Result<(), String> {
+    let trimmed = url.trim();
+    if !trimmed.starts_with("https://") && !trimmed.starts_with("http://") {
+        return Err("URL inválida para abertura no navegador.".to_string());
+    }
+    Command::new("cmd")
+        .args(["/C", "start", "", trimmed])
+        .spawn()
+        .map_err(|e| format!("Falha ao abrir navegador: {}", e))?;
+    Ok(())
+}
+
 pub fn set_windows_autostart(enabled: bool) -> Result<(), String> {
     let run_key = to_wide_null(r"Software\Microsoft\Windows\CurrentVersion\Run");
     let val_name = to_wide_null("NexusGameHub");

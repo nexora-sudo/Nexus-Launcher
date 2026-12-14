@@ -48,6 +48,9 @@ pub fn SettingsView(
     on_save_sgdb_key: EventHandler<String>,
     on_open_data_folder: EventHandler<()>,
     on_refresh_cache_stats: EventHandler<()>,
+    on_check_updates: EventHandler<()>,
+    on_simulate_update: Option<EventHandler<()>>,
+    checking_updates: bool,
     scanning: bool,
     clearing_cache: bool,
     cover_sync: Option<CoverSyncProgressPayload>,
@@ -85,6 +88,7 @@ pub fn SettingsView(
     let s_for_switch1 = settings.clone();
     let s_for_switch2 = settings.clone();
     let s_for_switch3 = settings.clone();
+    let s_for_auto_updates = settings.clone();
     let s_for_lang = settings.clone();
     let s_for_theme_sel = settings.clone();
     let s_for_revert = settings.clone();
@@ -230,6 +234,24 @@ pub fn SettingsView(
                                 on_change: move |v| {
                                     let mut next = s_for_switch3.clone();
                                     next.auto_scan_on_startup = v;
+                                    on_update_settings.call(next);
+                                },
+                            }
+                        }
+
+                        div { class: "setting-row",
+                            div { class: "setting-label",
+                                strong { "Verificar atualizações automaticamente (24h)" }
+                                span {
+                                    "Consulta o GitHub Releases (nexora-sudo/Nexus-Launcher) a cada 24 horas e avisa quando há nova versão."
+                                }
+                            }
+                            SwitchControl {
+                                checked: settings.auto_check_updates,
+                                aria_label: "Verificar atualizações automaticamente a cada 24 horas".to_string(),
+                                on_change: move |v| {
+                                    let mut next = s_for_auto_updates.clone();
+                                    next.auto_check_updates = v;
                                     on_update_settings.call(next);
                                 },
                             }
@@ -1011,19 +1033,69 @@ pub fn SettingsView(
                         div { class: "meta-grid",
                             div { class: "meta-box",
                                 span { "Versão" }
-                                strong { "1.2.0 (Windows x64)" }
+                                strong {
+                                    if cfg!(feature = "debug-updater") {
+                                        "{crate::updater::CURRENT_VERSION} Debug (Windows x64)"
+                                    } else {
+                                        "{crate::updater::CURRENT_VERSION} (Windows x64)"
+                                    }
+                                }
                             }
                             div { class: "meta-box",
                                 span { "Motor Nativo" }
                                 strong { "100% Rust (Dioxus Desktop)" }
                             }
                             div { class: "meta-box",
-                                span { "Interface" }
-                                strong { "Liquid Glass Personalizável" }
+                                span { "Atualizações GitHub" }
+                                strong {
+                                    if let Some(ref ts) = settings.last_update_check_at {
+                                        "Checado: {format_local_datetime(ts)}"
+                                    } else {
+                                        "Automático a cada 24h"
+                                    }
+                                }
                             }
                             div { class: "meta-box",
                                 span { "Jogos Monitorados" }
                                 strong { "{games_count} reais locais" }
+                            }
+                        }
+
+                        div { class: "setting-row",
+                            div { class: "setting-label",
+                                strong { "Atualizações do Nexus Launcher" }
+                                span {
+                                    "Verifica novas versões em github.com/nexora-sudo/Nexus-Launcher automaticamente a cada 24 horas ou sob demanda."
+                                }
+                            }
+                            div { style: "display: flex; gap: 8px; flex-wrap: wrap;",
+                                button {
+                                    r#type: "button",
+                                    class: "primary-btn primary-btn-sm",
+                                    disabled: checking_updates,
+                                    onclick: move |_| on_check_updates.call(()),
+                                    Icon {
+                                        name: "refresh",
+                                        size: 14,
+                                        class: if checking_updates { "spin".to_string() } else { String::new() },
+                                    }
+                                    span {
+                                        if checking_updates { "Verificando..." } else { "Verificar Atualizações" }
+                                    }
+                                }
+                                if cfg!(feature = "debug-updater") {
+                                    button {
+                                        r#type: "button",
+                                        class: "glass-btn debug-sim-btn",
+                                        onclick: move |_| {
+                                            if let Some(ref handler) = on_simulate_update {
+                                                handler.call(());
+                                            }
+                                        },
+                                        Icon { name: "flask", size: 14 }
+                                        span { "Simular Atualização" }
+                                    }
+                                }
                             }
                         }
 

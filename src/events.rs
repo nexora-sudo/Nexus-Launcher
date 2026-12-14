@@ -1,4 +1,5 @@
 use crate::models::{CoverSyncProgressPayload, GameCoverUpdatedPayload, PlaytimeTickPayload};
+use crate::updater::UpdateInfo;
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 
@@ -7,6 +8,7 @@ pub enum AppEvent {
     PlaytimeTick(PlaytimeTickPayload),
     CoverUpdated(GameCoverUpdatedPayload),
     CoverSyncProgress(CoverSyncProgressPayload),
+    UpdateAvailable(UpdateInfo),
     TrayRequestScan,
 }
 

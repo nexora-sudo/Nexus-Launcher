@@ -9,6 +9,7 @@ use crate::models::{
 };
 use crate::scanner;
 use crate::storage;
+use crate::updater::{self, UpdateCheckOutcome};
 use chrono::Utc;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -444,6 +445,30 @@ impl NexusBackend {
         launcher::open_in_explorer(path)
     }
 
+    pub fn open_external_url(&self, url: &str) -> Result<(), String> {
+        launcher::open_url(url)
+    }
+
+    pub fn check_for_updates_now(&self) -> Result<UpdateCheckOutcome, String> {
+        let outcome = updater::check_github_latest_release()?;
+        let now_iso = Utc::now().to_rfc3339();
+        if let Ok(mut guard) = self.state.lock() {
+            guard.settings.last_update_check_at = Some(now_iso);
+            let _ = storage::save_data(&guard);
+        }
+        Ok(outcome)
+    }
+
+    pub fn skip_update_version(&self, version: &str) -> Result<(), String> {
+        let mut guard = self
+            .state
+            .lock()
+            .map_err(|_| "Falha ao salvar preferência de atualização.".to_string())?;
+        guard.settings.skipped_update_version = Some(version.to_string());
+        storage::save_data(&guard)?;
+        Ok(())
+    }
+
     pub fn update_settings(&self, mut next: AppSettings) -> Result<AppSettings, String> {
         next.interface.sanitize();
         if matches!(next.theme.as_str(), "dark" | "light" | "auto")
@@ -458,9 +483,15 @@ impl NexusBackend {
             .lock()
             .map_err(|_| "Falha ao salvar configurações.".to_string())?;
 
-        // Preserve backend-only API key
+        // Preserve backend-only API key and updater tracking timestamps unless explicitly changed
         if next.steamgriddb_api_key.is_none() {
             next.steamgriddb_api_key = guard.settings.steamgriddb_api_key.clone();
+        }
+        if next.last_update_check_at.is_none() {
+            next.last_update_check_at = guard.settings.last_update_check_at.clone();
+        }
+        if next.skipped_update_version.is_none() {
+            next.skipped_update_version = guard.settings.skipped_update_version.clone();
         }
 
         let _ = launcher::set_windows_autostart(next.start_with_windows);

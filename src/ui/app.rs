@@ -14,6 +14,8 @@ use crate::ui::library_view::LibraryView;
 use crate::ui::settings_view::{SettingsSection, SettingsView};
 use crate::ui::sidebar::{NavTab, Sidebar};
 use crate::ui::topbar::TopBar;
+use crate::ui::update_modal::UpdateModal;
+use crate::updater::{UpdateCheckOutcome, UpdateInfo};
 use dioxus::prelude::*;
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
@@ -68,6 +70,8 @@ pub fn NexusApp() -> Element {
     let mut add_modal_open = use_signal(|| false);
     let mut add_modal_error = use_signal(|| Option::<String>::None);
     let mut selected_game_id = use_signal(|| Option::<String>::None);
+    let mut available_update = use_signal(|| Option::<UpdateInfo>::None);
+    let mut checking_updates = use_signal(|| false);
     let mut toast = use_signal(|| Option::<ToastState>::None);
     let mut toast_seq = use_signal(|| 0u64);
     let mut os_theme_tick = use_signal(|| 0u64);
@@ -154,6 +158,12 @@ pub fn NexusApp() -> Element {
                                     if let Ok(stats) = backend_ev.get_cover_cache_stats() {
                                         cache_stats.set(Some(stats));
                                     }
+                                }
+                            }
+                            AppEvent::UpdateAvailable(info) => {
+                                available_update.set(Some(info));
+                                if let Ok(boot) = backend_ev.get_bootstrap_state() {
+                                    settings.set(boot.settings);
                                 }
                             }
                             AppEvent::TrayRequestScan => {
@@ -527,6 +537,65 @@ pub fn NexusApp() -> Element {
         }
     };
 
+    let do_check_updates = {
+        let b = backend.clone();
+        move |_| {
+            if *checking_updates.read() {
+                return;
+            }
+            checking_updates.set(true);
+            let b = b.clone();
+            spawn(async move {
+                let res = tokio::task::spawn_blocking(move || b.check_for_updates_now()).await;
+                checking_updates.set(false);
+                match res {
+                    Ok(Ok(UpdateCheckOutcome::UpdateAvailable(info))) => {
+                        available_update.set(Some(info));
+                    }
+                    Ok(Ok(UpdateCheckOutcome::UpToDate { current_version, .. })) => {
+                        push_toast(
+                            format!("Você já está na versão mais recente ({}).", current_version),
+                            false,
+                        );
+                    }
+                    Ok(Err(e)) => push_toast(e, true),
+                    Err(e) => push_toast(format!("Erro ao verificar atualizações: {}", e), true),
+                }
+            });
+        }
+    };
+
+    let do_simulate_update: Option<EventHandler<()>> = {
+        #[cfg(feature = "debug-updater")]
+        {
+            Some(EventHandler::new(move |_| {
+                available_update.set(Some(crate::updater::build_simulated_update()));
+            }))
+        }
+        #[cfg(not(feature = "debug-updater"))]
+        {
+            None
+        }
+    };
+
+    let do_skip_update = {
+        let b = backend.clone();
+        move |ver: String| {
+            let _ = b.skip_update_version(&ver);
+            available_update.set(None);
+            push_toast(format!("Atualização {} ignorada até a próxima versão.", ver), false);
+        }
+    };
+
+    let do_open_github = {
+        let b = backend.clone();
+        move |url: String| {
+            if let Err(e) = b.open_external_url(&url) {
+                push_toast(e, true);
+            }
+        }
+    };
+
     let shell_cls = if *is_maximized.read() {
         "nexus-shell is-maximized"
     } else {
@@ -557,6 +626,7 @@ pub fn NexusApp() -> Element {
                 } else if e.key() == Key::Escape {
                     add_modal_open.set(false);
                     selected_game_id.set(None);
+                    available_update.set(None);
                 }
             },
 
@@ -612,6 +682,7 @@ pub fn NexusApp() -> Element {
                         },
                         running_games: running_games.clone(),
                         last_scan_at: last_scan_at.read().clone(),
+                        on_simulate_update: do_simulate_update,
                     }
 
                     main { class: "nexus-stage",
@@ -671,6 +742,9 @@ pub fn NexusApp() -> Element {
                                     on_save_sgdb_key: do_save_sgdb_key,
                                     on_open_data_folder: do_open_data_folder,
                                     on_refresh_cache_stats: do_refresh_cache_stats,
+                                    on_check_updates: do_check_updates,
+                                    on_simulate_update: do_simulate_update,
+                                    checking_updates: *checking_updates.read(),
                                     scanning: *scanning.read(),
                                     clearing_cache: *clearing_cache.read(),
                                     cover_sync: cover_sync.read().clone(),
@@ -708,6 +782,15 @@ pub fn NexusApp() -> Element {
                     on_set_manual_cover: do_set_manual_cover,
                     on_clear_manual_cover: do_clear_manual_cover,
                     fetching_cover: *fetching_single_cover.read(),
+                }
+            }
+
+            if let Some(upd_info) = available_update.read().clone() {
+                UpdateModal {
+                    info: upd_info,
+                    on_close: move |_| available_update.set(None),
+                    on_skip_version: do_skip_update,
+                    on_open_github: do_open_github,
                 }
             }
 

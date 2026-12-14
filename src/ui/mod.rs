@@ -11,3 +11,4 @@ pub mod nexus_logo;
 pub mod settings_view;
 pub mod sidebar;
 pub mod topbar;
+pub mod update_modal;
