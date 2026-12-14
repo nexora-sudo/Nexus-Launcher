@@ -1,3 +1,5 @@
+//! Nexus Launcher (Nexus Game Hub) — 100% Pure Rust Windows Game Launcher (Dioxus Desktop).
+
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 pub mod backend;
