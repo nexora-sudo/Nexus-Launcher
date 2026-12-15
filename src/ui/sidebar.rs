@@ -46,7 +46,7 @@ pub fn Sidebar(
             div {
                 class: "sidebar-brand",
                 onmousedown: move |_| {
-                    dioxus::desktop::window().drag();
+                    dioxus_desktop::window().drag();
                 },
                 NexusLogo { size: 40 }
                 div { class: "brand-text",

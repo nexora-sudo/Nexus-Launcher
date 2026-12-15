@@ -6,7 +6,8 @@ use crate::models::{
 use crate::scanner::normalize_path;
 use crate::storage::{resolve_data_dir, save_data};
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
-use image::ImageReader;
+use image::imageops::FilterType;
+use image::{DynamicImage, ImageReader};
 use reqwest::blocking::Client;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -15,7 +16,7 @@ use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, UNIX_EPOCH};
 
 pub const MIN_COVER_WIDTH: u32 = 600;
 pub const MIN_COVER_HEIGHT: u32 = 900;
@@ -114,9 +115,9 @@ pub fn save_cache_index(index: &CoverCacheIndex) -> Result<(), String> {
     fs::create_dir_all(&dir).map_err(|e| format!("Falha ao criar cache de capas: {}", e))?;
     let final_path = cache_index_path();
     let tmp_path = dir.join("index.json.tmp");
-    let json = serde_json::to_string_pretty(index)
+    let bytes = serde_json::to_vec(index)
         .map_err(|e| format!("Falha ao serializar índice de cache: {}", e))?;
-    fs::write(&tmp_path, json.as_bytes())
+    fs::write(&tmp_path, &bytes)
         .map_err(|e| format!("Falha ao gravar índice de cache: {}", e))?;
     if fs::rename(&tmp_path, &final_path).is_err() {
         fs::copy(&tmp_path, &final_path)
@@ -254,8 +255,186 @@ pub fn title_match_score(query: &str, candidate: &str) -> f64 {
     score
 }
 
-/// Check if an image buffer is a valid, high-resolution portrait cover (>= 600x900, non-distorted aspect).
-pub fn validate_portrait_image(bytes: &[u8]) -> Result<(u32, u32, &'static str), String> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ImageTier {
+    Full,
+    Card,
+    Thumb,
+}
+
+impl ImageTier {
+    pub fn tag(self) -> &'static str {
+        match self {
+            ImageTier::Full => "full",
+            ImageTier::Card => "card",
+            ImageTier::Thumb => "thumb",
+        }
+    }
+}
+
+fn fnv1a_hex(s: &str) -> String {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for b in s.as_bytes() {
+        h ^= *b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    format!("{:016x}", h)
+}
+
+fn variant_cache_path(src_path: &Path, src_len: u64, mtime_secs: u64, tier: ImageTier) -> Option<PathBuf> {
+    let subdir = match tier {
+        ImageTier::Card => "cards",
+        ImageTier::Thumb => "thumbs",
+        ImageTier::Full => return None,
+    };
+    let out_dir = resolve_data_dir().join("cache").join(subdir);
+    let key_hash = fnv1a_hex(&format!(
+        "{}|{}|{}|{}",
+        tier.tag(),
+        src_path.to_string_lossy().to_ascii_lowercase(),
+        src_len,
+        mtime_secs
+    ));
+    Some(out_dir.join(format!("{}.jpg", key_hash)))
+}
+
+fn encode_resized_tier(img: &DynamicImage, tier: ImageTier) -> Option<Vec<u8>> {
+    let (max_w, max_h, filter, quality) = match tier {
+        ImageTier::Card => (520u32, 780u32, FilterType::Lanczos3, 92u8),
+        ImageTier::Thumb => (160u32, 240u32, FilterType::Triangle, 88u8),
+        ImageTier::Full => return None,
+    };
+    if img.width() <= max_w && img.height() <= max_h {
+        return None;
+    }
+    let resized = img.resize(max_w, max_h, filter);
+    let rgb = resized.to_rgb8();
+    let mut out = Cursor::new(Vec::with_capacity(if tier == ImageTier::Card {
+        48 * 1024
+    } else {
+        12 * 1024
+    }));
+    let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, quality);
+    enc.encode_image(&rgb).ok()?;
+    Some(out.into_inner())
+}
+
+/// Pre-generate both `cards/` (520x780 Lanczos3) and `thumbs/` (160x240) directly from an already-decoded
+/// image buffer so zero extra decode occurs and first view of Library/Installed is instant.
+pub fn prewarm_variants_from_image(src_path: &Path, decoded: &DynamicImage) {
+    let Ok(meta) = fs::metadata(src_path) else {
+        return;
+    };
+    let src_len = meta.len();
+    let mtime_secs = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+
+    for tier in [ImageTier::Card, ImageTier::Thumb] {
+        if let Some(out_path) = variant_cache_path(src_path, src_len, mtime_secs, tier) {
+            if out_path.exists() {
+                continue;
+            }
+            if let Some(bytes) = encode_resized_tier(decoded, tier) {
+                if let Some(parent) = out_path.parent() {
+                    let _ = fs::create_dir_all(parent);
+                }
+                let _ = fs::write(&out_path, &bytes);
+            }
+        }
+    }
+}
+
+/// Background pre-warmer for existing cached covers that don't yet have `cards/` or `thumbs/` variants.
+/// Instant no-op when variants already exist on disk.
+pub fn prewarm_missing_variants_for_paths(cover_paths: Vec<String>) {
+    for raw_path in cover_paths {
+        let path = Path::new(&raw_path);
+        let Ok(meta) = fs::metadata(path) else {
+            continue;
+        };
+        let src_len = meta.len();
+        if src_len == 0 || src_len > 20 * 1024 * 1024 {
+            continue;
+        }
+        let mtime_secs = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+
+        let card_missing = variant_cache_path(path, src_len, mtime_secs, ImageTier::Card)
+            .map(|p| !p.exists())
+            .unwrap_or(false);
+        let thumb_missing = variant_cache_path(path, src_len, mtime_secs, ImageTier::Thumb)
+            .map(|p| !p.exists())
+            .unwrap_or(false);
+
+        if !card_missing && !thumb_missing {
+            continue;
+        }
+
+        if let Ok(bytes) = fs::read(path) {
+            if let Ok(decoded) = image::load_from_memory(&bytes) {
+                prewarm_variants_from_image(path, &decoded);
+            }
+        }
+    }
+}
+
+/// Load or build a retina-sharp derived cover variant cached on disk:
+/// - `Card`: max 520x780 Lanczos3 (2x HiDPI crisp for 145..240px cards; cuts GPU texture RAM by ~87%)
+/// - `Thumb`: max 160x240 Triangle (2.5x HiDPI crisp for 60x60 list thumbs)
+/// Full-resolution HD originals (`Full`) are ALWAYS preserved untouched for Hero banners & Headers.
+pub fn load_or_build_resized_variant(
+    src_path: &Path,
+    src_len: u64,
+    mtime_secs: u64,
+    tier: ImageTier,
+) -> Option<(&'static str, Vec<u8>)> {
+    let out_path = variant_cache_path(src_path, src_len, mtime_secs, tier)?;
+
+    if let Ok(cached) = fs::read(&out_path) {
+        if !cached.is_empty() {
+            return Some(("image/jpeg", cached));
+        }
+    }
+
+    let raw = fs::read(src_path).ok()?;
+    if raw.len() > 20 * 1024 * 1024 {
+        return None;
+    }
+
+    let img = image::load_from_memory(&raw).ok()?;
+    if let Some(bytes) = encode_resized_tier(&img, tier) {
+        if let Some(parent) = out_path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let _ = fs::write(&out_path, &bytes);
+        return Some(("image/jpeg", bytes));
+    }
+
+    // Already within target dimensions -> return original bytes untouched
+    let ext = src_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let mime = match ext.as_str() {
+        "png" => "image/png",
+        "webp" => "image/webp",
+        "bmp" => "image/bmp",
+        _ => "image/jpeg",
+    };
+    Some((mime, raw))
+}
+
+/// Validate a portrait cover and return its decoded `DynamicImage` to avoid decoding twice.
+fn validate_portrait_image_decoded(bytes: &[u8]) -> Result<(u32, u32, &'static str, DynamicImage), String> {
     if bytes.len() < 4096 {
         return Err("Arquivo de imagem muito pequeno ou inválido.".to_string());
     }
@@ -297,9 +476,15 @@ pub fn validate_portrait_image(bytes: &[u8]) -> Result<(u32, u32, &'static str),
     }
 
     // Full decode check to ensure bytes are not truncated/corrupted
-    image::load_from_memory(bytes)
+    let decoded = image::load_from_memory(bytes)
         .map_err(|e| format!("Imagem corrompida ou truncada: {}", e))?;
 
+    Ok((w, h, ext, decoded))
+}
+
+/// Check if an image buffer is a valid, high-resolution portrait cover (>= 600x900, non-distorted aspect).
+pub fn validate_portrait_image(bytes: &[u8]) -> Result<(u32, u32, &'static str), String> {
+    let (w, h, ext, _) = validate_portrait_image_decoded(bytes)?;
     Ok((w, h, ext))
 }
 
@@ -368,7 +553,11 @@ fn build_http_client() -> Result<Client, String> {
     Client::builder()
         .timeout(Duration::from_secs(9))
         .connect_timeout(Duration::from_secs(5))
-        .user_agent("NexusGameHub/1.1 (Windows Desktop Library; +https://github.com)")
+        .pool_max_idle_per_host(4)
+        .user_agent(format!(
+            "NexusGameHub/{} (Windows Desktop Library; +https://github.com/nexora-sudo/Nexus-Launcher)",
+            crate::updater::CURRENT_VERSION
+        ))
         .build()
         .map_err(|e| format!("Erro ao criar cliente HTTP: {}", e))
 }
@@ -735,6 +924,37 @@ pub fn resolve_cover_for_game(
     let cache_dir = covers_cache_dir();
     fs::create_dir_all(&cache_dir).map_err(|e| format!("Falha ao preparar cache: {}", e))?;
     let mut index = load_cache_index();
+    let mut client_opt: Option<Client> = None;
+    let mut index_dirty = false;
+
+    let res = resolve_cover_with_context(
+        game,
+        steamgriddb_api_key,
+        force,
+        &cache_dir,
+        &mut index,
+        &mut index_dirty,
+        &mut client_opt,
+    );
+
+    if index_dirty {
+        let _ = save_cache_index(&index);
+    }
+    res
+}
+
+fn resolve_cover_with_context(
+    game: &Game,
+    steamgriddb_api_key: Option<&str>,
+    force: bool,
+    cache_dir: &Path,
+    index: &mut CoverCacheIndex,
+    index_dirty: &mut bool,
+    client_slot: &mut Option<Client>,
+) -> Result<Option<ResolvedCover>, String> {
+    if game.manual_cover && !force {
+        return Ok(None);
+    }
 
     // 1. Check existing disk cache first (unless forced)
     if !force {
@@ -770,78 +990,116 @@ pub fn resolve_cover_for_game(
         }
     }
 
-    let client = build_http_client()?;
+    if client_slot.is_none() {
+        *client_slot = Some(build_http_client()?);
+    }
+    let client = client_slot.as_ref().unwrap();
 
     // 2. Gather official high-resolution candidates in priority order
     // Prefer >= 1000x1500 (e.g. Microsoft Store 1440x2160) while keeping Steam CDN 600x900+ as primary PC catalog
     let mut candidates: Vec<CandidateArt> = Vec::new();
+    let mut best_cover: Option<(Vec<u8>, u32, u32, &'static str, DynamicImage, CandidateArt)> = None;
 
-    if let Some(cand) = search_microsoft_catalog(&client, &game.title) {
-        candidates.push(cand);
-    }
-
-    if game.source == GameSource::Steam {
-        if let Some(ref appid) = game.source_id {
-            if let Some(cand) = fetch_steam_assets_for_appid(&client, appid, 1.0) {
-                candidates.push(cand);
-            }
-        }
-    } else if let Some(cand) = search_steam_store(&client, &game.title) {
-        candidates.push(cand);
-    }
-
-    if candidates.is_empty() {
-        if let Some(key) = steamgriddb_api_key {
-            if let Some(cand) = search_steamgriddb(&client, &game.title, key) {
-                candidates.push(cand);
-            }
-        }
-    }
-
-    // Order candidates: exact matches (>= 0.90) with Microsoft 1440x2160 first, then highest title score
-    candidates.sort_by(|a, b| {
-        let a_hi_res = a.source_name == "Microsoft Store" && a.score >= 0.88;
-        let b_hi_res = b.source_name == "Microsoft Store" && b.score >= 0.88;
-        b_hi_res
-            .cmp(&a_hi_res)
-            .then_with(|| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal))
-    });
-
-    let slug = sanitize_slug(&game.id);
-
-    // 3. Download and strictly validate pixel dimensions & integrity (>= 600x900, preferring >= 1000x1500)
-    let mut best_cover: Option<(Vec<u8>, u32, u32, &'static str, CandidateArt)> = None;
-
-    for cand in candidates {
-        for url in &cand.cover_urls {
-            if let Ok(bytes) = download_bytes(&client, url) {
-                if let Ok((w, h, ext)) = validate_portrait_image(&bytes) {
-                    let is_preferred = w >= PREFERRED_COVER_WIDTH && h >= PREFERRED_COVER_HEIGHT;
-                    let better_than_current = match &best_cover {
-                        None => true,
-                        Some((_, cw, ch, _, _)) => (w as u64 * h as u64) > (*cw as u64 * *ch as u64),
-                    };
-                    if better_than_current {
-                        best_cover = Some((bytes, w, h, ext, cand.clone()));
-                    }
-                    if is_preferred {
-                        break; // Found >= 1000x1500 official poster!
+    if let Some(cand) = search_microsoft_catalog(client, &game.title) {
+        // Fast path: if Microsoft Store already gives an exact/strong match, validate immediately
+        // to avoid an unnecessary second API round-trip when a >=1000x1500 poster succeeds.
+        if cand.score >= 0.88 {
+            for url in &cand.cover_urls {
+                if let Ok(bytes) = download_bytes(client, url) {
+                    if let Ok((w, h, ext, decoded)) = validate_portrait_image_decoded(&bytes) {
+                        let is_preferred = w >= PREFERRED_COVER_WIDTH && h >= PREFERRED_COVER_HEIGHT;
+                        let better = match &best_cover {
+                            None => true,
+                            Some((_, cw, ch, _, _, _)) => {
+                                (w as u64 * h as u64) > (*cw as u64 * *ch as u64)
+                            }
+                        };
+                        if better {
+                            best_cover = Some((bytes, w, h, ext, decoded, cand.clone()));
+                        }
+                        if is_preferred {
+                            break;
+                        }
                     }
                 }
             }
+        } else {
+            candidates.push(cand);
         }
-        if let Some((_, w, h, _, _)) = &best_cover {
-            if *w >= PREFERRED_COVER_WIDTH && *h >= PREFERRED_COVER_HEIGHT {
-                break;
+    }
+
+    let got_preferred = best_cover
+        .as_ref()
+        .map(|(_, w, h, _, _, _)| *w >= PREFERRED_COVER_WIDTH && *h >= PREFERRED_COVER_HEIGHT)
+        .unwrap_or(false);
+
+    if !got_preferred {
+        if game.source == GameSource::Steam {
+            if let Some(ref appid) = game.source_id {
+                if let Some(cand) = fetch_steam_assets_for_appid(client, appid, 1.0) {
+                    candidates.push(cand);
+                }
+            }
+        } else if let Some(cand) = search_steam_store(client, &game.title) {
+            candidates.push(cand);
+        }
+
+        if candidates.is_empty() && best_cover.is_none() {
+            if let Some(key) = steamgriddb_api_key {
+                if let Some(cand) = search_steamgriddb(client, &game.title, key) {
+                    candidates.push(cand);
+                }
+            }
+        }
+
+        // Order remaining candidates by highest title score
+        candidates.sort_by(|a, b| {
+            let a_hi_res = a.source_name == "Microsoft Store" && a.score >= 0.88;
+            let b_hi_res = b.source_name == "Microsoft Store" && b.score >= 0.88;
+            b_hi_res
+                .cmp(&a_hi_res)
+                .then_with(|| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal))
+        });
+
+        // 3. Download and strictly validate pixel dimensions & integrity (>= 600x900, preferring >= 1000x1500)
+        for cand in candidates {
+            for url in &cand.cover_urls {
+                if let Ok(bytes) = download_bytes(client, url) {
+                    if let Ok((w, h, ext, decoded)) = validate_portrait_image_decoded(&bytes) {
+                        let is_preferred =
+                            w >= PREFERRED_COVER_WIDTH && h >= PREFERRED_COVER_HEIGHT;
+                        let better_than_current = match &best_cover {
+                            None => true,
+                            Some((_, cw, ch, _, _, _)) => {
+                                (w as u64 * h as u64) > (*cw as u64 * *ch as u64)
+                            }
+                        };
+                        if better_than_current {
+                            best_cover = Some((bytes, w, h, ext, decoded, cand.clone()));
+                        }
+                        if is_preferred {
+                            break; // Found >= 1000x1500 official poster!
+                        }
+                    }
+                }
+            }
+            if let Some((_, w, h, _, _, _)) = &best_cover {
+                if *w >= PREFERRED_COVER_WIDTH && *h >= PREFERRED_COVER_HEIGHT {
+                    break;
+                }
             }
         }
     }
 
-    if let Some((cover_bytes, w, h, ext, cand)) = best_cover {
+    let slug = sanitize_slug(&game.id);
+
+    if let Some((cover_bytes, w, h, ext, decoded_cover, cand)) = best_cover {
         let cover_filename = format!("{}_cover.{}", slug, ext);
         let cover_dest = cache_dir.join(&cover_filename);
         fs::write(&cover_dest, &cover_bytes)
             .map_err(|e| format!("Falha ao salvar capa em cache: {}", e))?;
+        // Immediately pre-generate retina card & list thumb variants using the already-decoded image
+        prewarm_variants_from_image(&cover_dest, &decoded_cover);
 
         // Optional hero upgrade if game currently has no hero banner or is non-Steam
         let mut hero_filename: Option<String> = None;
@@ -853,7 +1111,7 @@ pub fn resolve_cover_for_game(
             || game.source != GameSource::Steam;
         if needs_hero {
             for hurl in &cand.hero_urls {
-                if let Ok(hbytes) = download_bytes(&client, hurl) {
+                if let Ok(hbytes) = download_bytes(client, hurl) {
                     if let Ok((_, _, hext)) = validate_hero_image(&hbytes) {
                         let hfile = format!("{}_hero.{}", slug, hext);
                         if fs::write(cache_dir.join(&hfile), &hbytes).is_ok() {
@@ -869,7 +1127,7 @@ pub fn resolve_cover_for_game(
         let mut header_filename: Option<String> = None;
         if game.header_path.is_none() {
             for hdr_url in &cand.header_urls {
-                if let Ok(hbytes) = download_bytes(&client, hdr_url) {
+                if let Ok(hbytes) = download_bytes(client, hdr_url) {
                     if let Ok(reader) = ImageReader::new(Cursor::new(&hbytes)).with_guessed_format()
                     {
                         let hext = match reader.format() {
@@ -904,7 +1162,7 @@ pub fn resolve_cover_for_game(
             status: "ok".to_string(),
         };
         index.entries.insert(game.id.clone(), entry);
-        let _ = save_cache_index(&index);
+        *index_dirty = true;
 
         return Ok(Some(ResolvedCover {
             cover_path: Some(normalize_path(&cover_dest)),
@@ -931,7 +1189,7 @@ pub fn resolve_cover_for_game(
             status: "not_found".to_string(),
         },
     );
-    let _ = save_cache_index(&index);
+    *index_dirty = true;
 
     Ok(None)
 }
@@ -992,8 +1250,8 @@ pub fn store_manual_cover(
         ));
     }
 
-    // Verify full image decode so corrupt files are rejected upfront
-    image::load_from_memory(&bytes)
+    // Verify full image decode so corrupt files are rejected upfront, and reuse it to pre-generate card/thumb caches
+    let decoded = image::load_from_memory(&bytes)
         .map_err(|e| format!("Imagem corrompida ou ilegível: {}", e))?;
 
     let cache_dir = covers_cache_dir();
@@ -1010,6 +1268,7 @@ pub fn store_manual_cover(
 
     let dest = cache_dir.join(format!("manual_{}.{}", slug, ext));
     fs::write(&dest, &bytes).map_err(|e| format!("Falha ao salvar capa manual: {}", e))?;
+    prewarm_variants_from_image(&dest, &decoded);
 
     Ok((normalize_path(&dest), w, h))
 }
@@ -1062,17 +1321,31 @@ pub fn spawn_background_cover_sync(
             in_progress: true,
         }));
 
+        let cache_dir = covers_cache_dir();
+        let _ = fs::create_dir_all(&cache_dir);
+        let mut index = load_cache_index();
+        let mut index_dirty = false;
+        let mut library_dirty = false;
+        let mut client_slot: Option<Client> = None;
+
         let mut updated = 0usize;
         for (idx, game) in candidates.iter().enumerate() {
-            if let Ok(Some(resolved)) =
-                resolve_cover_for_game(game, api_key.as_deref(), force)
-            {
+            if let Ok(Some(resolved)) = resolve_cover_with_context(
+                game,
+                api_key.as_deref(),
+                force,
+                &cache_dir,
+                &mut index,
+                &mut index_dirty,
+                &mut client_slot,
+            ) {
                 let payload = {
                     if let Ok(mut guard) = state.lock() {
                         if let Some(target) = guard.games.iter_mut().find(|g| g.id == game.id) {
                             if !target.manual_cover || force {
                                 apply_resolved_cover(target, &resolved);
-                                let ev = GameCoverUpdatedPayload {
+                                library_dirty = true;
+                                Some(GameCoverUpdatedPayload {
                                     game_id: target.id.clone(),
                                     cover_path: target.cover_path.clone(),
                                     hero_path: target.hero_path.clone(),
@@ -1081,9 +1354,7 @@ pub fn spawn_background_cover_sync(
                                     cover_height: target.cover_height,
                                     cover_source: target.cover_source.clone(),
                                     manual_cover: target.manual_cover,
-                                };
-                                let _ = save_data(&guard);
-                                Some(ev)
+                                })
                             } else {
                                 None
                             }
@@ -1100,9 +1371,23 @@ pub fn spawn_background_cover_sync(
                     bus.emit(AppEvent::CoverUpdated(p));
                 }
 
+                // Batch disk writes every 4 updates to avoid rewriting JSON on every single game
+                if updated > 0 && updated % 4 == 0 {
+                    if index_dirty {
+                        let _ = save_cache_index(&index);
+                        index_dirty = false;
+                    }
+                    if library_dirty {
+                        if let Ok(guard) = state.lock() {
+                            let _ = save_data(&guard);
+                        }
+                        library_dirty = false;
+                    }
+                }
+
                 // Polite rate-limit spacing when hitting external network APIs
                 if !resolved.from_cache {
-                    std::thread::sleep(Duration::from_millis(160));
+                    std::thread::sleep(Duration::from_millis(120));
                 }
             }
 
@@ -1112,6 +1397,15 @@ pub fn spawn_background_cover_sync(
                 updated,
                 in_progress: idx + 1 < total,
             }));
+        }
+
+        if index_dirty {
+            let _ = save_cache_index(&index);
+        }
+        if library_dirty {
+            if let Ok(guard) = state.lock() {
+                let _ = save_data(&guard);
+            }
         }
 
         COVER_SYNC_RUNNING.store(false, Ordering::SeqCst);
@@ -1145,23 +1439,30 @@ pub fn get_cache_stats(has_steamgriddb_key: bool) -> CoverCacheStats {
     }
 }
 
-/// Clear automatically downloaded cover cache files while preserving user's manual_* covers.
+/// Clear automatically downloaded cover cache files (and derived thumbnails) while preserving user's manual_* covers.
 pub fn clear_auto_cache() -> Result<usize, String> {
     let dir = covers_cache_dir();
-    if !dir.exists() {
-        return Ok(0);
-    }
     let mut removed = 0usize;
-    if let Ok(entries) = fs::read_dir(&dir) {
-        for entry in entries.filter_map(|e| e.ok()) {
-            let name = entry.file_name().to_string_lossy().to_string();
-            if name.starts_with("manual_") {
-                continue;
-            }
-            if entry.path().is_file() && fs::remove_file(entry.path()).is_ok() {
-                removed += 1;
+    if dir.exists() {
+        if let Ok(entries) = fs::read_dir(&dir) {
+            for entry in entries.filter_map(|e| e.ok()) {
+                let name = entry.file_name().to_string_lossy().to_string();
+                if name.starts_with("manual_") {
+                    continue;
+                }
+                if entry.path().is_file() && fs::remove_file(entry.path()).is_ok() {
+                    removed += 1;
+                }
             }
         }
+    }
+    let thumbs_dir = resolve_data_dir().join("cache").join("thumbs");
+    if thumbs_dir.exists() {
+        let _ = fs::remove_dir_all(&thumbs_dir);
+    }
+    let cards_dir = resolve_data_dir().join("cache").join("cards");
+    if cards_dir.exists() {
+        let _ = fs::remove_dir_all(&cards_dir);
     }
     Ok(removed)
 }

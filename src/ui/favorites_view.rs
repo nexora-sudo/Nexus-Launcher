@@ -1,33 +1,42 @@
-use crate::format::{format_playtime, format_session_clock, source_label};
+use crate::format::{
+    contains_ignore_case, format_playtime, format_session_clock, source_label,
+};
 use crate::models::Game;
 use crate::ui::game_artwork::{ArtworkVariant, GameArtwork};
 use crate::ui::icons::Icon;
 use dioxus::prelude::*;
+use std::sync::Arc;
 
 #[component]
 pub fn FavoritesView(
-    games: Vec<Game>,
-    search_query: String,
-    on_play_game: EventHandler<Game>,
-    on_select_game: EventHandler<Game>,
-    on_toggle_favorite: EventHandler<Game>,
+    games: ReadSignal<Vec<Arc<Game>>>,
+    search_query: ReadSignal<String>,
+    on_play_game: EventHandler<Arc<Game>>,
+    on_select_game: EventHandler<Arc<Game>>,
+    on_toggle_favorite: EventHandler<Arc<Game>>,
     on_go_to_library: EventHandler<()>,
 ) -> Element {
-    let q = search_query.trim().to_lowercase();
-    let mut favorites: Vec<Game> = games
-        .iter()
-        .filter(|g| g.is_favorite)
-        .filter(|g| {
-            if q.is_empty() {
-                return true;
-            }
-            g.title.to_lowercase().contains(&q)
-                || g.category.to_lowercase().contains(&q)
-                || source_label(&g.source).to_lowercase().contains(&q)
-        })
-        .cloned()
-        .collect();
-    favorites.sort_by(|a, b| b.playtime_seconds.cmp(&a.playtime_seconds));
+    let favorites_memo = use_memo(move || {
+        let all = games.read();
+        let q = search_query.read().trim().to_lowercase();
+        let mut favorites: Vec<Arc<Game>> = all
+            .iter()
+            .filter(|g| g.is_favorite)
+            .filter(|g| {
+                if q.is_empty() {
+                    return true;
+                }
+                contains_ignore_case(&g.title, &q)
+                    || contains_ignore_case(&g.category, &q)
+                    || contains_ignore_case(source_label(&g.source), &q)
+            })
+            .cloned()
+            .collect();
+        favorites.sort_by(|a, b| b.playtime_seconds.cmp(&a.playtime_seconds));
+        favorites
+    });
+
+    let favorites = favorites_memo.read().clone();
     let count = favorites.len();
 
     rsx! {

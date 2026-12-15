@@ -1,57 +1,83 @@
-use crate::format::{format_bytes, format_playtime, format_session_clock, source_label};
+use crate::format::{
+    contains_ignore_case, format_bytes, format_playtime, format_session_clock, source_label,
+};
 use crate::models::Game;
 use crate::ui::game_artwork::{ArtworkVariant, GameArtwork};
 use crate::ui::icons::Icon;
 use dioxus::prelude::*;
+use std::sync::Arc;
+use std::time::Duration;
+
+const INSTALLED_PAGE_SIZE: usize = 60;
 
 #[component]
 pub fn InstalledView(
-    games: Vec<Game>,
-    global_search: String,
-    on_play_game: EventHandler<Game>,
-    on_select_game: EventHandler<Game>,
-    on_toggle_favorite: EventHandler<Game>,
-    on_open_folder: EventHandler<Game>,
-    on_remove_game: EventHandler<Game>,
+    games: ReadSignal<Vec<Arc<Game>>>,
+    global_search: ReadSignal<String>,
+    on_play_game: EventHandler<Arc<Game>>,
+    on_select_game: EventHandler<Arc<Game>>,
+    on_toggle_favorite: EventHandler<Arc<Game>>,
+    on_open_folder: EventHandler<Arc<Game>>,
+    on_remove_game: EventHandler<Arc<Game>>,
 ) -> Element {
-    let mut local_filter = use_signal(String::new);
+    let mut local_filter_input = use_signal(String::new);
+    let mut debounced_local_filter = use_signal(String::new);
+    let mut filter_seq = use_signal(|| 0u64);
     let mut open_menu_id = use_signal(|| Option::<String>::None);
+    let mut visible_limit = use_signal(|| INSTALLED_PAGE_SIZE);
 
-    let filter_str = local_filter.read().clone();
-    let q = if !filter_str.trim().is_empty() {
-        filter_str.trim().to_lowercase()
-    } else {
-        global_search.trim().to_lowercase()
-    };
-
-    let mut installed: Vec<Game> = games
-        .iter()
-        .filter(|g| g.is_installed)
-        .filter(|g| {
-            if q.is_empty() {
-                return true;
-            }
-            g.title.to_lowercase().contains(&q)
-                || g.executable_name.to_lowercase().contains(&q)
-                || g.drive_letter
-                    .as_deref()
-                    .unwrap_or("")
-                    .to_lowercase()
-                    .contains(&q)
-                || source_label(&g.source).to_lowercase().contains(&q)
-        })
-        .cloned()
-        .collect();
-
-    installed.sort_by(|a, b| {
-        b.is_running
-            .cmp(&a.is_running)
-            .then_with(|| b.size_bytes.cmp(&a.size_bytes))
+    use_effect(move || {
+        let _ = global_search.read();
+        let _ = debounced_local_filter.read();
+        if *visible_limit.peek() != INSTALLED_PAGE_SIZE {
+            visible_limit.set(INSTALLED_PAGE_SIZE);
+        }
     });
 
-    let total_bytes: u64 = installed.iter().map(|g| g.size_bytes).sum();
-    let count = installed.len();
+    // Memoized filtering & sorting: opening the floating context menu never re-sorts the list!
+    let installed_memo = use_memo(move || {
+        let all = games.read();
+        let local_q = debounced_local_filter.read();
+        let q = if !local_q.trim().is_empty() {
+            local_q.trim().to_lowercase()
+        } else {
+            global_search.read().trim().to_lowercase()
+        };
+
+        let mut installed: Vec<Arc<Game>> = all
+            .iter()
+            .filter(|g| g.is_installed)
+            .filter(|g| {
+                if q.is_empty() {
+                    return true;
+                }
+                contains_ignore_case(&g.title, &q)
+                    || contains_ignore_case(&g.executable_name, &q)
+                    || contains_ignore_case(g.drive_letter.as_deref().unwrap_or(""), &q)
+                    || contains_ignore_case(source_label(&g.source), &q)
+            })
+            .cloned()
+            .collect();
+
+        installed.sort_by(|a, b| {
+            b.is_running
+                .cmp(&a.is_running)
+                .then_with(|| b.size_bytes.cmp(&a.size_bytes))
+        });
+
+        let total_bytes: u64 = installed.iter().map(|g| g.size_bytes).sum();
+        (installed, total_bytes)
+    });
+
+    let filter_str = local_filter_input.read().clone();
     let active_menu_id = open_menu_id.read().clone();
+    let limit = *visible_limit.read();
+    let memo_guard = installed_memo.read();
+    let (ref installed, total_bytes) = *memo_guard;
+    let count = installed.len();
+    let remaining_count = count.saturating_sub(limit);
+    let visible_installed: Vec<Arc<Game>> = installed.iter().take(limit).cloned().collect();
+    drop(memo_guard);
 
     rsx! {
         div { onclick: move |_| open_menu_id.set(None),
@@ -75,12 +101,27 @@ pub fn InstalledView(
                         placeholder: "Filtrar instalados...",
                         value: "{filter_str}",
                         "aria-label": "Filtrar jogos instalados",
-                        oninput: move |e| local_filter.set(e.value()),
+                        oninput: move |e| {
+                            let val = e.value();
+                            local_filter_input.set(val.clone());
+                            let seq = *filter_seq.read() + 1;
+                            filter_seq.set(seq);
+                            if val.trim().is_empty() {
+                                debounced_local_filter.set(String::new());
+                            } else {
+                                spawn(async move {
+                                    tokio::time::sleep(Duration::from_millis(120)).await;
+                                    if *filter_seq.read() == seq {
+                                        debounced_local_filter.set(val);
+                                    }
+                                });
+                            }
+                        },
                     }
                 }
             }
 
-            if installed.is_empty() {
+            if count == 0 {
                 div { class: "empty-state",
                     h3 { "Nenhum jogo instalado encontrado" }
                     p {
@@ -89,7 +130,7 @@ pub fn InstalledView(
                 }
             } else {
                 div { class: "installed-list",
-                    for game in installed {
+                    for game in visible_installed {
                         {
                             let gid = game.id.clone();
                             let is_menu_open = active_menu_id.as_deref() == Some(gid.as_str());
@@ -219,6 +260,20 @@ pub fn InstalledView(
                                 }
                             }
                         }
+                    }
+                }
+            }
+
+            if remaining_count > 0 {
+                div { style: "display: flex; justify-content: center; margin-top: 18px;",
+                    button {
+                        r#type: "button",
+                        class: "glass-btn",
+                        onclick: move |_| {
+                            let next = *visible_limit.read() + INSTALLED_PAGE_SIZE;
+                            visible_limit.set(next);
+                        },
+                        span { "Mostrar mais jogos ({remaining_count} restantes)" }
                     }
                 }
             }

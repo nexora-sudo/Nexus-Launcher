@@ -13,7 +13,7 @@ O **Nexus Launcher** (*Nexus Game Hub*) é um launcher e centralizador local de 
 - **Arquitetura 100% Rust em processo único:** todas as telas, modais, estado reativo, motor de temas, ícones SVG e lógica de sistema rodam diretamente em Rust nativo (`src/`), sem ponte IPC JSON/JS.
 - **Scanner multi-plataforma de jogos locais:** detecta jogos instalados via **Steam** (`libraryfolders.vdf`, manifestos `.acf` e `librarycache`), **Xbox / PC** (`XboxGames` / `MicrosoftGame.config`), **Epic Games**, **GOG Galaxy**, **Ubisoft Connect**, **Rockstar Games** e pastas locais/personalizadas, ignorando instaladores, redistribuíveis e ferramentas auxiliares.
 - **Adição manual de executáveis:** cadastro de qualquer `.exe` via seletor nativo do Windows (`rfd`), com suporte a título customizado, categoria, argumentos de inicialização e capa personalizada.
-- **Contador de horas sempre ativo:** thread nativa em Rust (`sysinfo`) que contabiliza segundos em tempo real sempre que um executável cadastrado está em execução — funcionando mesmo quando o jogo é aberto diretamente pelo Windows, sem passar pelo launcher — com persistência atômica em `%APPDATA%\NexusGameHub\library.json`.
+- **Contador de horas sempre ativo:** thread nativa em Rust via Win32 (`CreateToolhelp32Snapshot`) que contabiliza segundos em tempo real sempre que um executável cadastrado está em execução — funcionando mesmo quando o jogo é aberto diretamente pelo Windows, sem passar pelo launcher — com persistência atômica em `%APPDATA%\NexusGameHub\library.json`.
 - **Telemetria real de armazenamento (SSD / HD):** leitura direta via APIs nativas Win32 (`GetLogicalDrives`, `GetDiskFreeSpaceExW`, `DeviceIoControl`) exibindo espaço usado, livre e total de cada unidade na barra lateral.
 - **Capas em alta resolução e cache em disco:** busca assíncrona no backend Rust via Microsoft Store DisplayCatalog API e Steam Store/CDN (além de suporte opcional à chave pessoal do SteamGridDB mantida apenas localmente), com validação de dimensões/integridade, cache local em disco, fallback visual e substituição manual protegida contra sobrescrita automática.
 - **Protocolo nativo de ativos (`http://nexus.localhost`):** streaming direto do disco para capas HD e fontes offline embutidas no binário (`Sora Variable` e `Figtree Variable`), sem base64.
@@ -25,7 +25,7 @@ O **Nexus Launcher** (*Nexus Game Hub*) é um launcher e centralizador local de 
 ## Tecnologias Utilizadas
 
 - **Linguagem & UI:** [Rust](https://www.rust-lang.org/) (Edition 2021) + [Dioxus Desktop `0.7.10`](https://dioxuslabs.com/)
-- **Sistema & Windows:** `windows-sys`, `sysinfo`, `rfd`, `tray-icon` / `muda` (via Dioxus Desktop)
+- **Sistema & Windows:** `windows-sys` (Win32 APIs nativas), `rfd`, `tray-icon` / `muda` (via Dioxus Desktop)
 - **Rede, Imagens & Dados:** `reqwest` (`native-tls` / Windows SChannel), `image`, `serde` / `serde_json`, `tokio`, `walkdir`, `chrono`, `uuid`, `urlencoding`
 - **Estilo & Fontes Offline:** CSS Liquid Glass (`assets/styles/liquid-glass.css`) + fontes `Sora Variable` e `Figtree Variable` embutidas no executável
 

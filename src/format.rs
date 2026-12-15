@@ -136,3 +136,42 @@ pub fn asset_file_url(path: &str, cache_bust: &str) -> String {
         urlencoding::encode(cache_bust)
     )
 }
+
+pub fn asset_card_url(path: &str, cache_bust: &str) -> String {
+    format!(
+        "http://nexus.localhost/file?p={}&v={}&t=card",
+        urlencoding::encode(path),
+        urlencoding::encode(cache_bust)
+    )
+}
+
+pub fn asset_thumb_url(path: &str, cache_bust: &str) -> String {
+    format!(
+        "http://nexus.localhost/file?p={}&v={}&t=thumb",
+        urlencoding::encode(path),
+        urlencoding::encode(cache_bust)
+    )
+}
+
+/// Fast case-insensitive substring check where `needle_lower` is already lowercased.
+/// Uses zero heap allocations for ASCII strings (99%+ of PC game titles/paths) and
+/// falls back to full Unicode lowercasing for non-ASCII characters (e.g., accented Portuguese).
+#[inline]
+pub fn contains_ignore_case(haystack: &str, needle_lower: &str) -> bool {
+    if needle_lower.is_empty() {
+        return true;
+    }
+    if haystack.is_ascii() && needle_lower.is_ascii() {
+        let h = haystack.as_bytes();
+        let n = needle_lower.as_bytes();
+        if n.len() > h.len() {
+            return false;
+        }
+        return h.windows(n.len()).any(|w| {
+            w.iter()
+                .zip(n.iter())
+                .all(|(&a, &b)| a.to_ascii_lowercase() == b)
+        });
+    }
+    haystack.to_lowercase().contains(needle_lower)
+}

@@ -34,18 +34,31 @@ impl NexusBackend {
         safe
     }
 
-    pub fn get_bootstrap_state(&self) -> Result<BootstrapState, String> {
+    /// Fast lock-scoped initial state read without blocking on Win32 disk IOCTLs.
+    pub fn get_initial_state_fast(
+        &self,
+    ) -> Result<(Vec<Game>, AppSettings, Option<String>, String), String> {
         let data = self
             .state
             .lock()
             .map_err(|_| "Falha ao acessar estado da biblioteca.".to_string())?;
+        Ok((
+            data.games.clone(),
+            Self::redact_settings(&data.settings),
+            data.last_scan_at.clone(),
+            storage::data_file_path().to_string_lossy().to_string(),
+        ))
+    }
+
+    pub fn get_bootstrap_state(&self) -> Result<BootstrapState, String> {
+        let (games, settings, last_scan_at, data_path) = self.get_initial_state_fast()?;
         let disks = disks::get_system_disks();
         Ok(BootstrapState {
-            games: data.games.clone(),
+            games,
             disks,
-            settings: Self::redact_settings(&data.settings),
-            last_scan_at: data.last_scan_at.clone(),
-            data_path: storage::data_file_path().to_string_lossy().to_string(),
+            settings,
+            last_scan_at,
+            data_path,
         })
     }
 
@@ -227,6 +240,7 @@ impl NexusBackend {
 
     pub fn set_manual_cover(&self, id: &str, image_path: &str) -> Result<Game, String> {
         let (stored_path, w, h) = covers::store_manual_cover(id, image_path)?;
+        crate::clear_runtime_asset_cache();
         let mut guard = self
             .state
             .lock()
@@ -261,6 +275,7 @@ impl NexusBackend {
     }
 
     pub fn clear_manual_cover(&self, id: &str) -> Result<Game, String> {
+        crate::clear_runtime_asset_cache();
         let updated = {
             let mut guard = self
                 .state
@@ -335,6 +350,7 @@ impl NexusBackend {
             .ok_or_else(|| "Jogo não encontrado.".to_string())?;
 
         covers::apply_resolved_cover(game, &art);
+        crate::clear_runtime_asset_cache();
         let updated = game.clone();
         storage::save_data(&guard)?;
 
@@ -366,6 +382,7 @@ impl NexusBackend {
     }
 
     pub fn clear_cover_cache(&self) -> Result<usize, String> {
+        crate::clear_runtime_asset_cache();
         covers::clear_auto_cache()
     }
 
@@ -494,10 +511,15 @@ impl NexusBackend {
             next.skipped_update_version = guard.settings.skipped_update_version.clone();
         }
 
-        let _ = launcher::set_windows_autostart(next.start_with_windows);
-
+        let autostart_changed = guard.settings.start_with_windows != next.start_with_windows;
         guard.settings = next.clone();
         storage::save_data(&guard)?;
+        drop(guard);
+
+        if autostart_changed {
+            let _ = launcher::set_windows_autostart(next.start_with_windows);
+        }
+
         Ok(Self::redact_settings(&next))
     }
 

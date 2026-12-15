@@ -68,9 +68,9 @@ pub struct Game {
     pub launch_args: String,
     #[serde(default)]
     pub custom_title: bool,
-    #[serde(default)]
+    #[serde(default, skip_serializing)]
     pub is_running: bool,
-    #[serde(default)]
+    #[serde(default, skip_serializing)]
     pub current_session_seconds: u64,
 }
 

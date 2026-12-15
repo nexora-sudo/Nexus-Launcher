@@ -5,6 +5,7 @@ use crate::models::{Game, UpdateGameInput};
 use crate::ui::game_artwork::{ArtworkVariant, GameArtwork};
 use crate::ui::icons::Icon;
 use dioxus::prelude::*;
+use std::sync::Arc;
 
 const CATEGORIES: &[&str] = &[
     "Ação",
@@ -22,16 +23,16 @@ const CATEGORIES: &[&str] = &[
 
 #[component]
 pub fn GameDetailDrawer(
-    game: Game,
+    game: Arc<Game>,
     on_close: EventHandler<()>,
-    on_play: EventHandler<Game>,
-    on_toggle_favorite: EventHandler<Game>,
-    on_open_folder: EventHandler<Game>,
+    on_play: EventHandler<Arc<Game>>,
+    on_toggle_favorite: EventHandler<Arc<Game>>,
+    on_open_folder: EventHandler<Arc<Game>>,
     on_save: EventHandler<UpdateGameInput>,
-    on_remove: EventHandler<Game>,
-    on_fetch_cover_online: EventHandler<Game>,
-    on_set_manual_cover: EventHandler<(Game, String)>,
-    on_clear_manual_cover: EventHandler<Game>,
+    on_remove: EventHandler<Arc<Game>>,
+    on_fetch_cover_online: EventHandler<Arc<Game>>,
+    on_set_manual_cover: EventHandler<(Arc<Game>, String)>,
+    on_clear_manual_cover: EventHandler<Arc<Game>>,
     fetching_cover: bool,
 ) -> Element {
     let mut tracked_id = use_signal(|| game.id.clone());
@@ -199,16 +200,27 @@ pub fn GameDetailDrawer(
                                 style: "height: 30px; padding: 0 10px; font-size: 0.76rem;",
                                 disabled: fetching_cover,
                                 onclick: move |_| {
-                                    if let Some(picked) = rfd::FileDialog::new()
-                                        .set_title("Selecionar imagem de capa")
-                                        .add_filter("Imagens", &["png", "jpg", "jpeg", "webp", "bmp"])
-                                        .pick_file()
-                                    {
-                                        on_set_manual_cover.call((
-                                            g_manual.clone(),
-                                            picked.to_string_lossy().to_string(),
-                                        ));
-                                    }
+                                    let g_manual = g_manual.clone();
+                                    spawn(async move {
+                                        let picked = tokio::task::spawn_blocking(|| {
+                                            rfd::FileDialog::new()
+                                                .set_title("Selecionar imagem de capa")
+                                                .add_filter(
+                                                    "Imagens",
+                                                    &["png", "jpg", "jpeg", "webp", "bmp"],
+                                                )
+                                                .pick_file()
+                                        })
+                                        .await
+                                        .ok()
+                                        .flatten();
+                                        if let Some(picked) = picked {
+                                            on_set_manual_cover.call((
+                                                g_manual,
+                                                picked.to_string_lossy().to_string(),
+                                            ));
+                                        }
+                                    });
                                 },
                                 Icon { name: "image", size: 13 }
                                 span { "Substituir" }
@@ -268,13 +280,23 @@ pub fn GameDetailDrawer(
                             r#type: "button",
                             class: "glass-btn",
                             onclick: move |_| {
-                                if let Some(picked) = rfd::FileDialog::new()
-                                    .set_title("Selecionar executável do jogo")
-                                    .add_filter("Executáveis Windows", &["exe", "bat", "cmd", "lnk"])
-                                    .pick_file()
-                                {
-                                    exe_path.set(picked.to_string_lossy().to_string());
-                                }
+                                spawn(async move {
+                                    let picked = tokio::task::spawn_blocking(|| {
+                                        rfd::FileDialog::new()
+                                            .set_title("Selecionar executável do jogo")
+                                            .add_filter(
+                                                "Executáveis Windows",
+                                                &["exe", "bat", "cmd", "lnk"],
+                                            )
+                                            .pick_file()
+                                    })
+                                    .await
+                                    .ok()
+                                    .flatten();
+                                    if let Some(picked) = picked {
+                                        exe_path.set(picked.to_string_lossy().to_string());
+                                    }
+                                });
                             },
                             Icon { name: "folder-open", size: 14 }
                         }

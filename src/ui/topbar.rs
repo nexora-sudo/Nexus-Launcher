@@ -2,6 +2,7 @@ use crate::format::format_local_datetime;
 use crate::models::{CoverSyncProgressPayload, Game};
 use crate::ui::icons::Icon;
 use dioxus::prelude::*;
+use std::sync::Arc;
 
 #[component]
 pub fn TopBar(
@@ -17,7 +18,7 @@ pub fn TopBar(
     is_maximized: bool,
     on_toggle_maximize: EventHandler<()>,
     on_close_window: EventHandler<()>,
-    running_games: Vec<Game>,
+    running_games: Vec<Arc<Game>>,
     last_scan_at: Option<String>,
     on_simulate_update: Option<EventHandler<()>>,
 ) -> Element {
@@ -49,7 +50,7 @@ pub fn TopBar(
         header {
             class: "nexus-topbar",
             onmousedown: move |_| {
-                dioxus::desktop::window().drag();
+                dioxus_desktop::window().drag();
             },
             ondoubleclick: move |_| {
                 on_toggle_maximize.call(());
@@ -200,7 +201,7 @@ pub fn TopBar(
                         "aria-label": "Minimizar janela",
                         title: "Minimizar",
                         onclick: move |_| {
-                            dioxus::desktop::window().set_minimized(true);
+                            dioxus_desktop::window().set_minimized(true);
                         },
                         Icon { name: "minus", size: 14 }
                     }

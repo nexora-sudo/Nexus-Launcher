@@ -51,20 +51,6 @@ pub fn load_data() -> AppData {
                 for game in &mut parsed.games {
                     game.is_running = false;
                     game.current_session_seconds = 0;
-                    if !game.executable_path.is_empty() {
-                        game.is_installed = PathBuf::from(&game.executable_path).exists()
-                            || (!game.install_dir.is_empty()
-                                && PathBuf::from(&game.install_dir).exists());
-                    }
-                    // Hydrate image dimensions if missing
-                    if game.cover_width.is_none() {
-                        if let Some(ref cpath) = game.cover_path {
-                            if let Some((w, h)) = crate::icon_extract::inspect_image_dimensions(cpath) {
-                                game.cover_width = Some(w);
-                                game.cover_height = Some(h);
-                            }
-                        }
-                    }
                 }
                 parsed
             }
@@ -82,21 +68,16 @@ pub fn save_data(data: &AppData) -> Result<PathBuf, String> {
     let final_path = dir.join("library.json");
     let tmp_path = dir.join("library.json.tmp");
 
-    // Strip transient running state before persisting
-    let mut snapshot = data.clone();
-    for game in &mut snapshot.games {
-        game.is_running = false;
-        game.current_session_seconds = 0;
-    }
-
-    let json = serde_json::to_string_pretty(&snapshot)
+    // Transient runtime fields (`is_running`, `current_session_seconds`) are skipped during serialization,
+    // avoiding a full deep clone of `AppData` on every save while preserving 100% schema compatibility.
+    let bytes = serde_json::to_vec(data)
         .map_err(|e| format!("Falha ao serializar dados: {}", e))?;
 
-    fs::write(&tmp_path, json.as_bytes())
+    fs::write(&tmp_path, &bytes)
         .map_err(|e| format!("Falha ao gravar arquivo temporário {:?}: {}", tmp_path, e))?;
 
     // Atomic replacement on Windows
-    if let Err(_) = fs::rename(&tmp_path, &final_path) {
+    if fs::rename(&tmp_path, &final_path).is_err() {
         fs::copy(&tmp_path, &final_path)
             .map_err(|e| format!("Falha ao substituir arquivo de dados: {}", e))?;
         let _ = fs::remove_file(&tmp_path);

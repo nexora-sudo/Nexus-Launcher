@@ -1,6 +1,6 @@
 use crate::disks::get_system_disks;
-use crate::icon_extract::extract_exe_icon_data_url;
-use crate::models::{AppSettings, Game, GameSource};
+use crate::icon_extract::{extract_exe_icon_data_url, inspect_image_dimensions};
+use crate::models::{AppSettings, DiskInfo, Game, GameSource};
 use chrono::Utc;
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
@@ -12,6 +12,81 @@ use windows_sys::Win32::System::Registry::{
     RegCloseKey, RegEnumKeyExW, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER,
     HKEY_LOCAL_MACHINE, KEY_READ, REG_SZ,
 };
+
+struct ExistingLookup<'a> {
+    by_id: HashMap<&'a str, &'a Game>,
+    by_dir: HashMap<String, &'a Game>,
+}
+
+impl<'a> ExistingLookup<'a> {
+    fn new(existing: &'a [Game]) -> Self {
+        let mut by_id = HashMap::with_capacity(existing.len());
+        let mut by_dir = HashMap::with_capacity(existing.len());
+        for g in existing {
+            by_id.insert(g.id.as_str(), g);
+            if !g.install_dir.is_empty() {
+                by_dir.insert(g.install_dir.to_ascii_lowercase(), g);
+            }
+        }
+        Self { by_id, by_dir }
+    }
+
+    fn find(&self, id: &str, install_dir_norm: &str) -> Option<&'a Game> {
+        self.by_id
+            .get(id)
+            .copied()
+            .or_else(|| self.by_dir.get(&install_dir_norm.to_ascii_lowercase()).copied())
+    }
+
+    fn resolve_executables(
+        &self,
+        id: &str,
+        dir: &Path,
+        install_dir_norm: &str,
+        title_hint: &str,
+    ) -> (Option<PathBuf>, Vec<String>) {
+        if let Some(prev) = self.find(id, install_dir_norm) {
+            if !prev.executable_path.is_empty() && Path::new(&prev.executable_path).exists() {
+                return (
+                    Some(PathBuf::from(&prev.executable_path)),
+                    prev.match_executables.clone(),
+                );
+            }
+        }
+        discover_game_executables(dir, title_hint)
+    }
+
+    fn resolve_dir_size(&self, id: &str, dir: &Path, install_dir_norm: &str) -> u64 {
+        if let Some(prev) = self.find(id, install_dir_norm) {
+            if prev.size_bytes > 0 {
+                return prev.size_bytes;
+            }
+        }
+        compute_dir_size_bytes(dir)
+    }
+
+    fn resolve_icon(
+        &self,
+        id: &str,
+        install_dir_norm: &str,
+        exe_path: &str,
+        has_local_cover: bool,
+    ) -> Option<String> {
+        if let Some(prev) = self.find(id, install_dir_norm) {
+            if prev.icon_data_url.is_some() {
+                return prev.icon_data_url.clone();
+            }
+            if prev.cover_path.is_some() {
+                return None;
+            }
+        }
+        if has_local_cover {
+            None
+        } else {
+            extract_exe_icon_data_url(exe_path)
+        }
+    }
+}
 
 const BLACKLISTED_EXE_TOKENS: &[&str] = &[
     "unins",
@@ -558,7 +633,7 @@ fn find_steam_artwork(
     )
 }
 
-fn scan_steam(settings: &AppSettings) -> Vec<Game> {
+fn scan_steam(settings: &AppSettings, existing: &ExistingLookup<'_>) -> Vec<Game> {
     let mut games = Vec::new();
     let steam_root = match find_steam_root() {
         Some(r) => r,
@@ -638,7 +713,10 @@ fn scan_steam(settings: &AppSettings) -> Vec<Game> {
                 continue;
             }
 
-            let (best_exe, match_exes) = discover_game_executables(&full_install_dir, &name);
+            let id = format!("steam:{}", appid);
+            let install_dir_str = normalize_path(&full_install_dir);
+            let (best_exe, match_exes) =
+                existing.resolve_executables(&id, &full_install_dir, &install_dir_str, &name);
             let exe_path = match best_exe {
                 Some(p) => normalize_path(&p),
                 None => continue, // Skip soundtracks/content packs with no executable
@@ -651,22 +729,18 @@ fn scan_steam(settings: &AppSettings) -> Vec<Game> {
                 .to_ascii_lowercase();
 
             let (cover_path, hero_path, header_path) = find_steam_artwork(&steam_root, &appid);
-            let icon_data_url = if cover_path.is_none() {
-                extract_exe_icon_data_url(&exe_path)
-            } else {
-                None
-            };
+            let cover_dims = cover_path.as_deref().and_then(inspect_image_dimensions);
+            let icon_data_url =
+                existing.resolve_icon(&id, &install_dir_str, &exe_path, cover_path.is_some());
 
             let final_size = if size_on_disk > 0 {
                 size_on_disk
             } else {
-                compute_dir_size_bytes(&full_install_dir)
+                existing.resolve_dir_size(&id, &full_install_dir, &install_dir_str)
             };
 
-            let install_dir_str = normalize_path(&full_install_dir);
-
             games.push(Game {
-                id: format!("steam:{}", appid),
+                id,
                 title: name.clone(),
                 executable_path: exe_path.clone(),
                 executable_name: exe_name,
@@ -685,8 +759,8 @@ fn scan_steam(settings: &AppSettings) -> Vec<Game> {
                 cover_path: cover_path.clone(),
                 hero_path,
                 header_path,
-                cover_width: cover_path.as_deref().and_then(crate::icon_extract::inspect_image_dimensions).map(|(w, _)| w),
-                cover_height: cover_path.as_deref().and_then(crate::icon_extract::inspect_image_dimensions).map(|(_, h)| h),
+                cover_width: cover_dims.map(|(w, _)| w),
+                cover_height: cover_dims.map(|(_, h)| h),
                 cover_source: cover_path.as_ref().map(|_| "Steam Local".to_string()),
                 manual_cover: false,
                 icon_data_url,
@@ -714,10 +788,9 @@ fn extract_xml_attr(content: &str, attr: &str) -> Option<String> {
     }
 }
 
-fn scan_xbox_games() -> Vec<Game> {
+fn scan_xbox_games(disks: &[DiskInfo], existing: &ExistingLookup<'_>) -> Vec<Game> {
     let mut games = Vec::new();
     let now = Utc::now().to_rfc3339();
-    let disks = get_system_disks();
 
     for disk in disks {
         let xbox_dir = PathBuf::from(&disk.mount_point).join("XboxGames");
@@ -783,7 +856,18 @@ fn scan_xbox_games() -> Vec<Game> {
                 }
             }
 
-            let (discovered_exe, mut match_exes) = discover_game_executables(&content_dir, &title);
+            let install_dir_str = normalize_path(&folder);
+            let slug = folder_name
+                .to_ascii_lowercase()
+                .replace(|c: char| !c.is_ascii_alphanumeric(), "_");
+            let id = format!(
+                "xbox:{}:{}",
+                disk.letter.trim_end_matches(':').to_ascii_lowercase(),
+                slug
+            );
+
+            let (discovered_exe, mut match_exes) =
+                existing.resolve_executables(&id, &content_dir, &install_dir_str, &title);
             let final_exe = explicit_exe.or(discovered_exe);
             let exe_path = match final_exe {
                 Some(p) => normalize_path(&p),
@@ -799,14 +883,12 @@ fn scan_xbox_games() -> Vec<Game> {
                 match_exes.push(exe_name.clone());
             }
 
-            let icon_data_url = extract_exe_icon_data_url(&exe_path);
-            let install_dir_str = normalize_path(&folder);
-            let slug = folder_name
-                .to_ascii_lowercase()
-                .replace(|c: char| !c.is_ascii_alphanumeric(), "_");
+            let cover_dims = cover_path.as_deref().and_then(inspect_image_dimensions);
+            let icon_data_url =
+                existing.resolve_icon(&id, &install_dir_str, &exe_path, cover_path.is_some());
 
             games.push(Game {
-                id: format!("xbox:{}:{}", disk.letter.trim_end_matches(':').to_ascii_lowercase(), slug),
+                id: id.clone(),
                 title: title.clone(),
                 executable_path: exe_path,
                 executable_name: exe_name,
@@ -818,15 +900,15 @@ fn scan_xbox_games() -> Vec<Game> {
                 playtime_seconds: 0,
                 last_played: None,
                 added_at: now.clone(),
-                size_bytes: compute_dir_size_bytes(&folder),
+                size_bytes: existing.resolve_dir_size(&id, &folder, &install_dir_str),
                 drive_letter: extract_drive_letter(&install_dir_str),
                 is_favorite: false,
                 is_installed: true,
                 cover_path: cover_path.clone(),
                 hero_path,
                 header_path: None,
-                cover_width: cover_path.as_deref().and_then(crate::icon_extract::inspect_image_dimensions).map(|(w, _)| w),
-                cover_height: cover_path.as_deref().and_then(crate::icon_extract::inspect_image_dimensions).map(|(_, h)| h),
+                cover_width: cover_dims.map(|(w, _)| w),
+                cover_height: cover_dims.map(|(_, h)| h),
                 cover_source: cover_path.as_ref().map(|_| "Xbox Local".to_string()),
                 manual_cover: false,
                 icon_data_url,
@@ -841,7 +923,7 @@ fn scan_xbox_games() -> Vec<Game> {
     games
 }
 
-fn scan_epic_games() -> Vec<Game> {
+fn scan_epic_games(existing: &ExistingLookup<'_>) -> Vec<Game> {
     let mut games = Vec::new();
     let manifests_dir = PathBuf::from(r"C:\ProgramData\Epic\EpicGamesLauncher\Data\Manifests");
     if !manifests_dir.is_dir() {
@@ -893,6 +975,9 @@ fn scan_epic_games() -> Vec<Game> {
             continue;
         }
 
+        let id = format!("epic:{}", app_name.to_ascii_lowercase());
+        let install_dir_str = normalize_path(&install_loc);
+
         let launch_exe_rel = val
             .get("LaunchExecutable")
             .and_then(|v| v.as_str())
@@ -908,7 +993,8 @@ fn scan_epic_games() -> Vec<Game> {
             None
         };
 
-        let (discovered, mut match_exes) = discover_game_executables(&install_loc, &title);
+        let (discovered, mut match_exes) =
+            existing.resolve_executables(&id, &install_loc, &install_dir_str, &title);
         let exe_path = match explicit_exe.or(discovered) {
             Some(p) => normalize_path(&p),
             None => continue,
@@ -926,13 +1012,12 @@ fn scan_epic_games() -> Vec<Game> {
             .get("InstallSize")
             .and_then(|v| v.as_u64())
             .filter(|&s| s > 0)
-            .unwrap_or_else(|| compute_dir_size_bytes(&install_loc));
+            .unwrap_or_else(|| existing.resolve_dir_size(&id, &install_loc, &install_dir_str));
 
-        let install_dir_str = normalize_path(&install_loc);
-        let icon_data_url = extract_exe_icon_data_url(&exe_path);
+        let icon_data_url = existing.resolve_icon(&id, &install_dir_str, &exe_path, false);
 
         games.push(Game {
-            id: format!("epic:{}", app_name.to_ascii_lowercase()),
+            id,
             title: title.clone(),
             executable_path: exe_path,
             executable_name: exe_name,
@@ -966,7 +1051,7 @@ fn scan_epic_games() -> Vec<Game> {
     games
 }
 
-fn scan_gog_games() -> Vec<Game> {
+fn scan_gog_games(existing: &ExistingLookup<'_>) -> Vec<Game> {
     let mut games = Vec::new();
     let now = Utc::now().to_rfc3339();
     let base = r"SOFTWARE\WOW6432Node\GOG.com\Games";
@@ -984,10 +1069,13 @@ fn scan_gog_games() -> Vec<Game> {
         if !install_dir.exists() {
             continue;
         }
+        let id = format!("gog:{}", sub);
+        let install_dir_str = normalize_path(&install_dir);
         let explicit_exe = read_reg_string(HKEY_LOCAL_MACHINE, &key_path, "exe")
             .map(PathBuf::from)
             .filter(|p| p.exists());
-        let (discovered, mut match_exes) = discover_game_executables(&install_dir, &title);
+        let (discovered, mut match_exes) =
+            existing.resolve_executables(&id, &install_dir, &install_dir_str, &title);
         let exe_path = match explicit_exe.or(discovered) {
             Some(p) => normalize_path(&p),
             None => continue,
@@ -1000,11 +1088,10 @@ fn scan_gog_games() -> Vec<Game> {
         if !match_exes.contains(&exe_name) {
             match_exes.push(exe_name.clone());
         }
-        let install_dir_str = normalize_path(&install_dir);
-        let icon_data_url = extract_exe_icon_data_url(&exe_path);
+        let icon_data_url = existing.resolve_icon(&id, &install_dir_str, &exe_path, false);
 
         games.push(Game {
-            id: format!("gog:{}", sub),
+            id: id.clone(),
             title: title.clone(),
             executable_path: exe_path,
             executable_name: exe_name,
@@ -1016,7 +1103,7 @@ fn scan_gog_games() -> Vec<Game> {
             playtime_seconds: 0,
             last_played: None,
             added_at: now.clone(),
-            size_bytes: compute_dir_size_bytes(&install_dir),
+            size_bytes: existing.resolve_dir_size(&id, &install_dir, &install_dir_str),
             drive_letter: extract_drive_letter(&install_dir_str),
             is_favorite: false,
             is_installed: true,
@@ -1037,7 +1124,7 @@ fn scan_gog_games() -> Vec<Game> {
     games
 }
 
-fn scan_ubisoft_games() -> Vec<Game> {
+fn scan_ubisoft_games(existing: &ExistingLookup<'_>) -> Vec<Game> {
     let mut games = Vec::new();
     let now = Utc::now().to_rfc3339();
     let base = r"SOFTWARE\WOW6432Node\Ubisoft\Launcher\Installs";
@@ -1051,12 +1138,15 @@ fn scan_ubisoft_games() -> Vec<Game> {
         if !install_dir.exists() {
             continue;
         }
+        let id = format!("ubisoft:{}", sub);
+        let install_dir_str = normalize_path(&install_dir);
         let title = install_dir
             .file_name()
             .and_then(|n| n.to_str())
             .unwrap_or(&sub)
             .to_string();
-        let (discovered, match_exes) = discover_game_executables(&install_dir, &title);
+        let (discovered, match_exes) =
+            existing.resolve_executables(&id, &install_dir, &install_dir_str, &title);
         let exe_path = match discovered {
             Some(p) => normalize_path(&p),
             None => continue,
@@ -1066,11 +1156,10 @@ fn scan_ubisoft_games() -> Vec<Game> {
             .and_then(|n| n.to_str())
             .unwrap_or("")
             .to_ascii_lowercase();
-        let install_dir_str = normalize_path(&install_dir);
-        let icon_data_url = extract_exe_icon_data_url(&exe_path);
+        let icon_data_url = existing.resolve_icon(&id, &install_dir_str, &exe_path, false);
 
         games.push(Game {
-            id: format!("ubisoft:{}", sub),
+            id: id.clone(),
             title: title.clone(),
             executable_path: exe_path,
             executable_name: exe_name,
@@ -1082,7 +1171,7 @@ fn scan_ubisoft_games() -> Vec<Game> {
             playtime_seconds: 0,
             last_played: None,
             added_at: now.clone(),
-            size_bytes: compute_dir_size_bytes(&install_dir),
+            size_bytes: existing.resolve_dir_size(&id, &install_dir, &install_dir_str),
             drive_letter: extract_drive_letter(&install_dir_str),
             is_favorite: false,
             is_installed: true,
@@ -1103,7 +1192,7 @@ fn scan_ubisoft_games() -> Vec<Game> {
     games
 }
 
-fn scan_rockstar_games() -> Vec<Game> {
+fn scan_rockstar_games(existing: &ExistingLookup<'_>) -> Vec<Game> {
     let mut games = Vec::new();
     let now = Utc::now().to_rfc3339();
     let base = r"SOFTWARE\WOW6432Node\Rockstar Games";
@@ -1123,7 +1212,13 @@ fn scan_rockstar_games() -> Vec<Game> {
         if !install_dir.exists() {
             continue;
         }
-        let (discovered, match_exes) = discover_game_executables(&install_dir, &sub);
+        let slug = sub
+            .to_ascii_lowercase()
+            .replace(|c: char| !c.is_ascii_alphanumeric(), "_");
+        let id = format!("rockstar:{}", slug);
+        let install_dir_str = normalize_path(&install_dir);
+        let (discovered, match_exes) =
+            existing.resolve_executables(&id, &install_dir, &install_dir_str, &sub);
         let exe_path = match discovered {
             Some(p) => normalize_path(&p),
             None => continue,
@@ -1133,14 +1228,10 @@ fn scan_rockstar_games() -> Vec<Game> {
             .and_then(|n| n.to_str())
             .unwrap_or("")
             .to_ascii_lowercase();
-        let install_dir_str = normalize_path(&install_dir);
-        let icon_data_url = extract_exe_icon_data_url(&exe_path);
-        let slug = sub
-            .to_ascii_lowercase()
-            .replace(|c: char| !c.is_ascii_alphanumeric(), "_");
+        let icon_data_url = existing.resolve_icon(&id, &install_dir_str, &exe_path, false);
 
         games.push(Game {
-            id: format!("rockstar:{}", slug),
+            id: id.clone(),
             title: sub.clone(),
             executable_path: exe_path,
             executable_name: exe_name,
@@ -1152,7 +1243,7 @@ fn scan_rockstar_games() -> Vec<Game> {
             playtime_seconds: 0,
             last_played: None,
             added_at: now.clone(),
-            size_bytes: compute_dir_size_bytes(&install_dir),
+            size_bytes: existing.resolve_dir_size(&id, &install_dir, &install_dir_str),
             drive_letter: extract_drive_letter(&install_dir_str),
             is_favorite: false,
             is_installed: true,
@@ -1200,14 +1291,18 @@ fn find_folder_artwork(dir: &Path) -> (Option<String>, Option<String>) {
     (cover, hero)
 }
 
-fn scan_local_directories(custom_dirs: &[String]) -> Vec<Game> {
+fn scan_local_directories(
+    custom_dirs: &[String],
+    disks: &[DiskInfo],
+    existing: &ExistingLookup<'_>,
+) -> Vec<Game> {
     let mut games = Vec::new();
     let now = Utc::now().to_rfc3339();
     let mut dirs_to_scan: Vec<PathBuf> = Vec::new();
     let mut seen_dirs: HashSet<String> = HashSet::new();
 
     // Standard user game directories across all detected fixed drives
-    for disk in get_system_disks() {
+    for disk in disks {
         for standard_name in &["Jogos", "Games", "PC Games"] {
             let cand = PathBuf::from(&disk.mount_point).join(standard_name);
             if cand.is_dir() {
@@ -1252,7 +1347,13 @@ fn scan_local_directories(custom_dirs: &[String]) -> Vec<Game> {
                     .and_then(|n| n.to_str())
                     .unwrap_or("Jogo Local")
                     .to_string();
-                let (best_exe, match_exes) = discover_game_executables(&root_dir, &title);
+                let install_dir_str = normalize_path(&root_dir);
+                let slug = install_dir_str
+                    .to_ascii_lowercase()
+                    .replace(|c: char| !c.is_ascii_alphanumeric(), "_");
+                let id = format!("local:{}", slug);
+                let (best_exe, match_exes) =
+                    existing.resolve_executables(&id, &root_dir, &install_dir_str, &title);
                 if let Some(exe) = best_exe {
                     let exe_path = normalize_path(&exe);
                     let exe_name = exe
@@ -1260,15 +1361,17 @@ fn scan_local_directories(custom_dirs: &[String]) -> Vec<Game> {
                         .and_then(|n| n.to_str())
                         .unwrap_or("")
                         .to_ascii_lowercase();
-                    let install_dir_str = normalize_path(&root_dir);
                     let (cover_path, hero_path) = find_folder_artwork(&root_dir);
-                    let icon_data_url = extract_exe_icon_data_url(&exe_path);
-                    let slug = install_dir_str
-                        .to_ascii_lowercase()
-                        .replace(|c: char| !c.is_ascii_alphanumeric(), "_");
+                    let cover_dims = cover_path.as_deref().and_then(inspect_image_dimensions);
+                    let icon_data_url = existing.resolve_icon(
+                        &id,
+                        &install_dir_str,
+                        &exe_path,
+                        cover_path.is_some(),
+                    );
 
                     games.push(Game {
-                        id: format!("local:{}", slug),
+                        id: id.clone(),
                         title: title.clone(),
                         executable_path: exe_path,
                         executable_name: exe_name,
@@ -1280,15 +1383,15 @@ fn scan_local_directories(custom_dirs: &[String]) -> Vec<Game> {
                         playtime_seconds: 0,
                         last_played: None,
                         added_at: now.clone(),
-                        size_bytes: compute_dir_size_bytes(&root_dir),
+                        size_bytes: existing.resolve_dir_size(&id, &root_dir, &install_dir_str),
                         drive_letter: extract_drive_letter(&install_dir_str),
                         is_favorite: false,
                         is_installed: true,
                         cover_path: cover_path.clone(),
                         hero_path,
                         header_path: None,
-                        cover_width: cover_path.as_deref().and_then(crate::icon_extract::inspect_image_dimensions).map(|(w, _)| w),
-                        cover_height: cover_path.as_deref().and_then(crate::icon_extract::inspect_image_dimensions).map(|(_, h)| h),
+                        cover_width: cover_dims.map(|(w, _)| w),
+                        cover_height: cover_dims.map(|(_, h)| h),
                         cover_source: cover_path.as_ref().map(|_| "Pasta Local".to_string()),
                         manual_cover: false,
                         icon_data_url,
@@ -1325,7 +1428,14 @@ fn scan_local_directories(custom_dirs: &[String]) -> Vec<Game> {
                 continue;
             }
 
-            let (best_exe, match_exes) = discover_game_executables(&sub, &folder_name);
+            let install_dir_str = normalize_path(&sub);
+            let slug = install_dir_str
+                .to_ascii_lowercase()
+                .replace(|c: char| !c.is_ascii_alphanumeric(), "_");
+            let id = format!("local:{}", slug);
+
+            let (best_exe, match_exes) =
+                existing.resolve_executables(&id, &sub, &install_dir_str, &folder_name);
             let exe = match best_exe {
                 Some(p) => p,
                 None => continue,
@@ -1337,15 +1447,13 @@ fn scan_local_directories(custom_dirs: &[String]) -> Vec<Game> {
                 .and_then(|n| n.to_str())
                 .unwrap_or("")
                 .to_ascii_lowercase();
-            let install_dir_str = normalize_path(&sub);
             let (cover_path, hero_path) = find_folder_artwork(&sub);
-            let icon_data_url = extract_exe_icon_data_url(&exe_path);
-            let slug = install_dir_str
-                .to_ascii_lowercase()
-                .replace(|c: char| !c.is_ascii_alphanumeric(), "_");
+            let cover_dims = cover_path.as_deref().and_then(inspect_image_dimensions);
+            let icon_data_url =
+                existing.resolve_icon(&id, &install_dir_str, &exe_path, cover_path.is_some());
 
             games.push(Game {
-                id: format!("local:{}", slug),
+                id: id.clone(),
                 title: folder_name.clone(),
                 executable_path: exe_path,
                 executable_name: exe_name,
@@ -1357,15 +1465,15 @@ fn scan_local_directories(custom_dirs: &[String]) -> Vec<Game> {
                 playtime_seconds: 0,
                 last_played: None,
                 added_at: now.clone(),
-                size_bytes: compute_dir_size_bytes(&sub),
+                size_bytes: existing.resolve_dir_size(&id, &sub, &install_dir_str),
                 drive_letter: extract_drive_letter(&install_dir_str),
                 is_favorite: false,
                 is_installed: true,
                 cover_path: cover_path.clone(),
                 hero_path,
                 header_path: None,
-                cover_width: cover_path.as_deref().and_then(crate::icon_extract::inspect_image_dimensions).map(|(w, _)| w),
-                cover_height: cover_path.as_deref().and_then(crate::icon_extract::inspect_image_dimensions).map(|(_, h)| h),
+                cover_width: cover_dims.map(|(w, _)| w),
+                cover_height: cover_dims.map(|(_, h)| h),
                 cover_source: cover_path.as_ref().map(|_| "Pasta Local".to_string()),
                 manual_cover: false,
                 icon_data_url,
@@ -1380,7 +1488,8 @@ fn scan_local_directories(custom_dirs: &[String]) -> Vec<Game> {
     games
 }
 
-/// Run full local scan across all real PC game libraries without inventing or mocking any game.
+/// Run full local scan across all real PC game libraries in parallel, reusing cached
+/// sizes/icons/executables for unchanged installations without inventing or mocking any game.
 pub fn scan_all_local_games(
     existing_games: &[Game],
     settings: &AppSettings,
@@ -1395,14 +1504,44 @@ pub fn scan_all_local_games(
         "Pastas Locais".to_string(),
     ];
 
-    let mut discovered: Vec<Game> = Vec::new();
-    discovered.extend(scan_steam(settings));
-    discovered.extend(scan_xbox_games());
-    discovered.extend(scan_epic_games());
-    discovered.extend(scan_gog_games());
-    discovered.extend(scan_ubisoft_games());
-    discovered.extend(scan_rockstar_games());
-    discovered.extend(scan_local_directories(&settings.custom_scan_dirs));
+    let disks = get_system_disks();
+    let existing_lookup = ExistingLookup::new(existing_games);
+
+    let (steam_g, xbox_g, epic_g, gog_g, ubisoft_g, rockstar_g, local_g) = std::thread::scope(|s| {
+        let h_steam = s.spawn(|| scan_steam(settings, &existing_lookup));
+        let h_xbox = s.spawn(|| scan_xbox_games(&disks, &existing_lookup));
+        let h_epic = s.spawn(|| scan_epic_games(&existing_lookup));
+        let h_gog = s.spawn(|| scan_gog_games(&existing_lookup));
+        let h_ubi = s.spawn(|| scan_ubisoft_games(&existing_lookup));
+        let h_rock = s.spawn(|| scan_rockstar_games(&existing_lookup));
+        let local = scan_local_directories(&settings.custom_scan_dirs, &disks, &existing_lookup);
+        (
+            h_steam.join().unwrap_or_default(),
+            h_xbox.join().unwrap_or_default(),
+            h_epic.join().unwrap_or_default(),
+            h_gog.join().unwrap_or_default(),
+            h_ubi.join().unwrap_or_default(),
+            h_rock.join().unwrap_or_default(),
+            local,
+        )
+    });
+
+    let mut discovered: Vec<Game> = Vec::with_capacity(
+        steam_g.len()
+            + xbox_g.len()
+            + epic_g.len()
+            + gog_g.len()
+            + ubisoft_g.len()
+            + rockstar_g.len()
+            + local_g.len(),
+    );
+    discovered.extend(steam_g);
+    discovered.extend(xbox_g);
+    discovered.extend(epic_g);
+    discovered.extend(gog_g);
+    discovered.extend(ubisoft_g);
+    discovered.extend(rockstar_g);
+    discovered.extend(local_g);
 
     // Deduplicate discovered games by canonical executable path and by normalized title+source
     let mut unique_discovered: Vec<Game> = Vec::new();

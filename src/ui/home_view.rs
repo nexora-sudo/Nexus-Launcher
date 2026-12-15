@@ -1,21 +1,71 @@
-use crate::format::{format_bytes, format_playtime, format_session_clock, source_label};
+use crate::format::{
+    contains_ignore_case, format_bytes, format_playtime, format_session_clock, source_label,
+};
 use crate::models::Game;
 use crate::ui::game_artwork::{ArtworkVariant, GameArtwork};
 use crate::ui::icons::Icon;
 use dioxus::prelude::*;
+use std::sync::Arc;
 
 #[component]
 pub fn HomeView(
-    games: Vec<Game>,
-    on_play_game: EventHandler<Game>,
-    on_select_game: EventHandler<Game>,
-    on_toggle_favorite: EventHandler<Game>,
+    games: ReadSignal<Vec<Arc<Game>>>,
+    search_query: ReadSignal<String>,
+    on_play_game: EventHandler<Arc<Game>>,
+    on_select_game: EventHandler<Arc<Game>>,
+    on_toggle_favorite: EventHandler<Arc<Game>>,
     on_open_add_modal: EventHandler<()>,
     on_scan_now: EventHandler<()>,
     on_go_to_library: EventHandler<()>,
     scanning: bool,
 ) -> Element {
-    if games.is_empty() {
+    let summary_memo = use_memo(move || {
+        let all = games.read();
+        let q = search_query.read().trim().to_lowercase();
+        let mut filtered: Vec<Arc<Game>> = if q.is_empty() {
+            all.clone()
+        } else {
+            all.iter()
+                .filter(|g| {
+                    contains_ignore_case(&g.title, &q)
+                        || contains_ignore_case(&g.category, &q)
+                        || contains_ignore_case(&g.executable_name, &q)
+                })
+                .cloned()
+                .collect()
+        };
+
+        filtered.sort_by(|a, b| {
+            b.is_running
+                .cmp(&a.is_running)
+                .then_with(|| b.last_played.cmp(&a.last_played))
+                .then_with(|| b.playtime_seconds.cmp(&a.playtime_seconds))
+                .then_with(|| {
+                    let a_art = u8::from(a.hero_path.is_some() || a.cover_path.is_some());
+                    let b_art = u8::from(b.hero_path.is_some() || b.cover_path.is_some());
+                    b_art.cmp(&a_art)
+                })
+                .then_with(|| b.size_bytes.cmp(&a.size_bytes))
+        });
+
+        let total_count = filtered.len();
+        let installed_count = filtered.iter().filter(|g| g.is_installed).count();
+        let total_seconds: u64 = filtered.iter().map(|g| g.playtime_seconds).sum();
+        let featured = filtered.first().cloned();
+        let continue_games: Vec<Arc<Game>> = filtered.into_iter().take(4).collect();
+        (
+            featured,
+            continue_games,
+            total_count,
+            installed_count,
+            total_seconds,
+        )
+    });
+
+    let (featured_opt, continue_games, total_count, installed_count, total_seconds) =
+        summary_memo.read().clone();
+
+    let Some(featured) = featured_opt else {
         return rsx! {
             div { class: "empty-state", style: "margin-top: 32px;",
                 div { class: "empty-icon-wrap",
@@ -44,29 +94,10 @@ pub fn HomeView(
                 }
             }
         };
-    }
+    };
 
-    let mut sorted = games.clone();
-    sorted.sort_by(|a, b| {
-        b.is_running
-            .cmp(&a.is_running)
-            .then_with(|| b.last_played.cmp(&a.last_played))
-            .then_with(|| b.playtime_seconds.cmp(&a.playtime_seconds))
-            .then_with(|| {
-                let a_art = u8::from(a.hero_path.is_some() || a.cover_path.is_some());
-                let b_art = u8::from(b.hero_path.is_some() || b.cover_path.is_some());
-                b_art.cmp(&a_art)
-            })
-            .then_with(|| b.size_bytes.cmp(&a.size_bytes))
-    });
-
-    let featured = sorted[0].clone();
-    let featured_play = featured.clone();
-    let featured_sel = featured.clone();
-    let continue_games: Vec<Game> = sorted.iter().take(4).cloned().collect();
-    let total_seconds: u64 = games.iter().map(|g| g.playtime_seconds).sum();
-    let installed_count = games.iter().filter(|g| g.is_installed).count();
-    let total_count = games.len();
+    let featured_play = Arc::clone(&featured);
+    let featured_sel = Arc::clone(&featured);
 
     rsx! {
         div {

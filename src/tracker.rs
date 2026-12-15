@@ -6,7 +6,13 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
+use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+    CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
+};
+use windows_sys::Win32::System::Threading::{
+    OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION,
+};
 
 /// Generic Windows system executables that should ONLY match by exact full path (never filename-only).
 const GENERIC_EXE_NAMES: &[&str] = &[
@@ -30,40 +36,109 @@ const GENERIC_EXE_NAMES: &[&str] = &[
     "app.exe",
 ];
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct RunningProcessSnapshot {
     pub full_paths: HashSet<String>,
     pub exe_names: HashSet<String>,
 }
 
-pub fn capture_running_processes(sys: &mut System) -> RunningProcessSnapshot {
-    sys.refresh_processes_specifics(
-        ProcessesToUpdate::All,
-        true,
-        ProcessRefreshKind::nothing().with_exe(UpdateKind::OnlyIfNotSet),
-    );
+fn query_process_full_path_lower(pid: u32, buf: &mut [u16; 1024]) -> Option<String> {
+    if pid == 0 {
+        return None;
+    }
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if handle.is_null() {
+            return None;
+        }
+        let mut len = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(handle, 0, buf.as_mut_ptr(), &mut len);
+        CloseHandle(handle);
+        if ok == 0 || len == 0 {
+            return None;
+        }
+        let mut s = String::from_utf16_lossy(&buf[..len as usize]);
+        if s.contains('/') {
+            s = s.replace('/', "\\");
+        }
+        while s.ends_with('\\') {
+            s.pop();
+        }
+        s.make_ascii_lowercase();
+        if s.is_empty() {
+            None
+        } else {
+            Some(s)
+        }
+    }
+}
 
+/// Fast native Win32 process snapshot using Toolhelp32 (zero `sysinfo`, zero `rayon` thread pool).
+/// When `watched_names` is `Some`, only processes whose executable filename is in the watched set
+/// incur an `OpenProcess`/`QueryFullProcessImageNameW` call — keeping idle CPU near 0%.
+pub fn capture_running_processes_filtered(
+    watched_names: Option<&HashSet<String>>,
+) -> RunningProcessSnapshot {
     let mut full_paths = HashSet::new();
     let mut exe_names = HashSet::new();
 
-    for proc_info in sys.processes().values() {
-        let name = proc_info.name().to_string_lossy().to_ascii_lowercase();
-        if !name.is_empty() {
-            exe_names.insert(name);
+    unsafe {
+        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if snap == INVALID_HANDLE_VALUE || snap.is_null() {
+            return RunningProcessSnapshot::default();
         }
-        if let Some(exe) = proc_info.exe() {
-            let norm = exe
-                .to_string_lossy()
-                .replace('/', "\\")
-                .trim_end_matches('\\')
-                .to_ascii_lowercase();
-            if !norm.is_empty() {
-                if let Some(fname) = Path::new(&norm).file_name().and_then(|n| n.to_str()) {
-                    exe_names.insert(fname.to_ascii_lowercase());
+
+        let mut entry: PROCESSENTRY32W = std::mem::zeroed();
+        entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+
+        let mut path_buf = [0u16; 1024];
+        let mut name_scratch = String::with_capacity(64);
+
+        if Process32FirstW(snap, &mut entry) != 0 {
+            loop {
+                let nul_pos = entry
+                    .szExeFile
+                    .iter()
+                    .position(|&c| c == 0)
+                    .unwrap_or(entry.szExeFile.len());
+
+                name_scratch.clear();
+                for ch in std::char::decode_utf16(entry.szExeFile[..nul_pos].iter().copied()) {
+                    if let Ok(c) = ch {
+                        name_scratch.push(c.to_ascii_lowercase());
+                    }
                 }
-                full_paths.insert(norm);
+
+                if !name_scratch.is_empty() {
+                    let is_relevant = match watched_names {
+                        Some(set) => set.contains(&name_scratch),
+                        None => true,
+                    };
+
+                    if is_relevant {
+                        exe_names.insert(name_scratch.clone());
+                        if let Some(full) =
+                            query_process_full_path_lower(entry.th32ProcessID, &mut path_buf)
+                        {
+                            if let Some(fname) =
+                                Path::new(&full).file_name().and_then(|n| n.to_str())
+                            {
+                                if fname != name_scratch {
+                                    exe_names.insert(fname.to_string());
+                                }
+                            }
+                            full_paths.insert(full);
+                        }
+                    }
+                }
+
+                if Process32NextW(snap, &mut entry) == 0 {
+                    break;
+                }
             }
         }
+
+        CloseHandle(snap);
     }
 
     RunningProcessSnapshot {
@@ -72,30 +147,72 @@ pub fn capture_running_processes(sys: &mut System) -> RunningProcessSnapshot {
     }
 }
 
-pub fn is_game_matching_snapshot(game: &Game, snapshot: &RunningProcessSnapshot) -> bool {
-    let target_path = game
-        .executable_path
-        .replace('/', "\\")
-        .trim_end_matches('\\')
-        .to_ascii_lowercase();
+/// Capture all running processes (used in unit tests and diagnostic helpers).
+pub fn capture_running_processes() -> RunningProcessSnapshot {
+    capture_running_processes_filtered(None)
+}
 
-    if !target_path.is_empty() && snapshot.full_paths.contains(&target_path) {
-        return true;
+fn normalize_lower_path(raw: &str) -> String {
+    let mut s = if raw.contains('/') {
+        raw.replace('/', "\\")
+    } else {
+        raw.to_string()
+    };
+    while s.ends_with('\\') {
+        s.pop();
+    }
+    s.make_ascii_lowercase();
+    s
+}
+
+pub fn build_watched_exe_set(games: &[Game]) -> HashSet<String> {
+    let mut set = HashSet::with_capacity(games.len() * 2);
+    for g in games {
+        if !g.executable_name.is_empty() {
+            set.insert(g.executable_name.to_ascii_lowercase());
+        }
+        for m in &g.match_executables {
+            if !m.is_empty() {
+                set.insert(m.to_ascii_lowercase());
+            }
+        }
+    }
+    set
+}
+
+pub fn is_game_matching_snapshot(game: &Game, snapshot: &RunningProcessSnapshot) -> bool {
+    if snapshot.exe_names.is_empty() && snapshot.full_paths.is_empty() {
+        return false;
     }
 
-    let install_prefix = game
-        .install_dir
-        .replace('/', "\\")
-        .trim_end_matches('\\')
-        .to_ascii_lowercase();
-    if !install_prefix.is_empty() && install_prefix.len() > 4 {
-        let prefix_slash = format!("{}\\", install_prefix);
+    // Fast pre-check: if neither primary exe nor any match_executables is running by filename, skip path checks
+    let name_hit = (!game.executable_name.is_empty()
+        && snapshot.exe_names.contains(&game.executable_name))
+        || game
+            .match_executables
+            .iter()
+            .any(|m| !m.is_empty() && snapshot.exe_names.contains(m));
+
+    if !name_hit && snapshot.full_paths.is_empty() {
+        return false;
+    }
+
+    if !game.executable_path.is_empty() {
+        let target_path = normalize_lower_path(&game.executable_path);
+        if !target_path.is_empty() && snapshot.full_paths.contains(&target_path) {
+            return true;
+        }
+    }
+
+    if !game.install_dir.is_empty() && game.install_dir.len() > 4 && !snapshot.full_paths.is_empty()
+    {
+        let mut prefix_slash = normalize_lower_path(&game.install_dir);
+        prefix_slash.push('\\');
         for running_path in &snapshot.full_paths {
             if running_path.starts_with(&prefix_slash) {
                 if let Some(fname) = Path::new(running_path).file_name().and_then(|n| n.to_str()) {
-                    let lower_fname = fname.to_ascii_lowercase();
-                    if lower_fname == game.executable_name
-                        || game.match_executables.iter().any(|m| m == &lower_fname)
+                    if fname == game.executable_name
+                        || game.match_executables.iter().any(|m| m == fname)
                     {
                         return true;
                     }
@@ -144,6 +261,22 @@ impl PlaytimeTracker {
         snapshot: &RunningProcessSnapshot,
         now: Instant,
     ) -> (PlaytimeTickPayload, bool) {
+        // Ultra-fast idle path: zero matched processes and zero active sessions -> zero allocations/I/O
+        if snapshot.exe_names.is_empty()
+            && snapshot.full_paths.is_empty()
+            && self.sessions.is_empty()
+        {
+            return (
+                PlaytimeTickPayload {
+                    active_game_ids: Vec::new(),
+                    updates: Vec::new(),
+                    total_monitored_games: data.games.len(),
+                    checked_at: String::new(),
+                },
+                false,
+            );
+        }
+
         let mut active_ids = Vec::new();
         let mut updates = Vec::new();
         let mut should_persist_immediately = false;
@@ -214,7 +347,8 @@ impl PlaytimeTracker {
         }
 
         let persisted = if should_persist_immediately
-            || (self.dirty && now.saturating_duration_since(self.last_persist) >= Duration::from_secs(5))
+            || (self.dirty
+                && now.saturating_duration_since(self.last_persist) >= Duration::from_secs(15))
         {
             if save_data(data).is_ok() {
                 self.dirty = false;
@@ -238,32 +372,69 @@ impl PlaytimeTracker {
     }
 }
 
+fn games_watch_signature(games: &[Game]) -> u64 {
+    let mut h: u64 = games.len() as u64;
+    for g in games {
+        h = h
+            .wrapping_mul(1099511628211)
+            .wrapping_add(g.executable_name.len() as u64)
+            .wrapping_add(g.match_executables.len() as u64);
+        for b in g.executable_name.as_bytes() {
+            h = h.wrapping_mul(1099511628211) ^ (*b as u64);
+        }
+    }
+    h
+}
+
 /// Spawn the always-on background monitor thread for the pure-Rust desktop app.
 pub fn spawn_background_monitor(bus: EventBus, state: Arc<Mutex<AppData>>) {
     std::thread::spawn(move || {
-        let mut sys = System::new();
         let mut tracker = PlaytimeTracker::new();
+        let mut cached_sig: u64 = u64::MAX;
+        let mut watched_names: HashSet<String> = HashSet::new();
+        let mut prev_had_active = false;
 
         loop {
             let poll_secs = {
-                state
-                    .lock()
-                    .map(|d| d.settings.process_poll_interval_secs.clamp(1, 15))
-                    .unwrap_or(2)
-            };
-
-            let snapshot = capture_running_processes(&mut sys);
-            let tick_payload = {
-                if let Ok(mut guard) = state.lock() {
-                    let (payload, _) = tracker.process_tick(&mut guard, &snapshot, Instant::now());
-                    Some(payload)
-                } else {
-                    None
+                match state.lock() {
+                    Ok(d) => {
+                        let sig = games_watch_signature(&d.games);
+                        if sig != cached_sig {
+                            watched_names = build_watched_exe_set(&d.games);
+                            cached_sig = sig;
+                        }
+                        d.settings.process_poll_interval_secs.clamp(1, 30)
+                    }
+                    Err(_) => 2,
                 }
             };
 
-            if let Some(payload) = tick_payload {
-                bus.emit(AppEvent::PlaytimeTick(payload));
+            if !watched_names.is_empty() || prev_had_active {
+                let snapshot = capture_running_processes_filtered(Some(&watched_names));
+                let has_candidates = !snapshot.exe_names.is_empty()
+                    || !snapshot.full_paths.is_empty()
+                    || prev_had_active;
+
+                if has_candidates {
+                    let tick_payload = {
+                        if let Ok(mut guard) = state.lock() {
+                            let (payload, _) =
+                                tracker.process_tick(&mut guard, &snapshot, Instant::now());
+                            Some(payload)
+                        } else {
+                            None
+                        }
+                    };
+
+                    if let Some(payload) = tick_payload {
+                        let now_active = !payload.active_game_ids.is_empty();
+                        // Only wake the UI when a game is actively running, just started, or just stopped
+                        if now_active || !payload.updates.is_empty() || prev_had_active {
+                            prev_had_active = now_active;
+                            bus.emit(AppEvent::PlaytimeTick(payload));
+                        }
+                    }
+                }
             }
 
             std::thread::sleep(Duration::from_secs(poll_secs));

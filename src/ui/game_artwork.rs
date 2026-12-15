@@ -1,6 +1,7 @@
-use crate::format::{asset_file_url, initials_from_title};
+use crate::format::{asset_card_url, asset_file_url, asset_thumb_url, initials_from_title};
 use crate::models::Game;
 use dioxus::prelude::*;
+use std::sync::Arc;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ArtworkVariant {
@@ -12,7 +13,7 @@ pub enum ArtworkVariant {
 
 #[component]
 pub fn GameArtwork(
-    game: Game,
+    game: Arc<Game>,
     variant: ArtworkVariant,
     #[props(default = String::new())] class: String,
 ) -> Element {
@@ -42,19 +43,29 @@ pub fn GameArtwork(
     );
 
     let mut failed_src = use_signal(|| Option::<String>::None);
-    let url = preferred_path.map(|p| asset_file_url(p, &cache_bust));
+    let url = preferred_path.map(|p| match variant {
+        ArtworkVariant::Thumb => asset_thumb_url(p, &cache_bust),
+        ArtworkVariant::Cover => asset_card_url(p, &cache_bust),
+        ArtworkVariant::Hero | ArtworkVariant::Header => asset_file_url(p, &cache_bust),
+    });
 
     if let Some(src) = url {
         let is_errored = failed_src.read().as_deref() == Some(src.as_str());
         if !is_errored {
             let src_err = src.clone();
+            let loading_mode = if variant == ArtworkVariant::Hero {
+                "eager"
+            } else {
+                "lazy"
+            };
             return rsx! {
                 img {
                     src: "{src}",
                     alt: "{game.title}",
                     class: "artwork-img {class}",
                     draggable: "false",
-                    loading: "lazy",
+                    loading: "{loading_mode}",
+                    decoding: "async",
                     onerror: move |_| failed_src.set(Some(src_err.clone())),
                 }
             };

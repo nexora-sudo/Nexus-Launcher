@@ -105,18 +105,28 @@ pub fn AddGameModal(
                                 r#type: "button",
                                 class: "glass-btn",
                                 onclick: move |_| {
-                                    if let Some(picked) = rfd::FileDialog::new()
-                                        .set_title("Selecionar executável do jogo")
-                                        .add_filter("Executáveis Windows", &["exe", "bat", "cmd", "lnk"])
-                                        .pick_file()
-                                    {
-                                        let p = picked.to_string_lossy().to_string();
-                                        if title.read().trim().is_empty() {
-                                            title.set(filename_stem(&p));
+                                    spawn(async move {
+                                        let picked = tokio::task::spawn_blocking(|| {
+                                            rfd::FileDialog::new()
+                                                .set_title("Selecionar executável do jogo")
+                                                .add_filter(
+                                                    "Executáveis Windows",
+                                                    &["exe", "bat", "cmd", "lnk"],
+                                                )
+                                                .pick_file()
+                                        })
+                                        .await
+                                        .ok()
+                                        .flatten();
+                                        if let Some(picked) = picked {
+                                            let p = picked.to_string_lossy().to_string();
+                                            if title.read().trim().is_empty() {
+                                                title.set(filename_stem(&p));
+                                            }
+                                            executable_path.set(p);
+                                            local_error.set(None);
                                         }
-                                        executable_path.set(p);
-                                        local_error.set(None);
-                                    }
+                                    });
                                 },
                                 Icon { name: "folder-open", size: 15 }
                                 span { "Procurar" }
@@ -165,13 +175,23 @@ pub fn AddGameModal(
                                 r#type: "button",
                                 class: "glass-btn",
                                 onclick: move |_| {
-                                    if let Some(picked) = rfd::FileDialog::new()
-                                        .set_title("Selecionar imagem de capa")
-                                        .add_filter("Imagens", &["png", "jpg", "jpeg", "webp", "bmp"])
-                                        .pick_file()
-                                    {
-                                        cover_path.set(picked.to_string_lossy().to_string());
-                                    }
+                                    spawn(async move {
+                                        let picked = tokio::task::spawn_blocking(|| {
+                                            rfd::FileDialog::new()
+                                                .set_title("Selecionar imagem de capa")
+                                                .add_filter(
+                                                    "Imagens",
+                                                    &["png", "jpg", "jpeg", "webp", "bmp"],
+                                                )
+                                                .pick_file()
+                                        })
+                                        .await
+                                        .ok()
+                                        .flatten();
+                                        if let Some(picked) = picked {
+                                            cover_path.set(picked.to_string_lossy().to_string());
+                                        }
+                                    });
                                 },
                                 Icon { name: "image", size: 15 }
                                 span { "Imagem" }

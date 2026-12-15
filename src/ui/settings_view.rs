@@ -6,6 +6,7 @@ use crate::theme_engine::{cover_aspect_to_css, ACCENT_SWATCHES, SURFACE_PRESETS}
 use crate::ui::game_artwork::{ArtworkVariant, GameArtwork};
 use crate::ui::icons::Icon;
 use dioxus::prelude::*;
+use std::sync::Arc;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettingsSection {
@@ -57,7 +58,7 @@ pub fn SettingsView(
     cache_stats: Option<CoverCacheStats>,
     last_scan_at: Option<String>,
     data_path: String,
-    games: Vec<Game>,
+    games: ReadSignal<Vec<Arc<Game>>>,
     initial_section: SettingsSection,
     on_notify: EventHandler<(String, bool)>,
 ) -> Element {
@@ -67,46 +68,36 @@ pub fn SettingsView(
     let mut session_baseline = use_signal(|| settings.interface.clone());
 
     let cur_sec = *section.read();
-    let iface = settings.interface.clone();
+    let iface = &settings.interface;
     let def_iface = InterfaceSettings::default();
-    let has_changes_from_default = iface != def_iface;
+    let has_changes_from_default = cur_sec == SettingsSection::Interface && *iface != def_iface;
 
-    let preview_game = games
-        .iter()
-        .find(|g| g.cover_path.is_some())
-        .or_else(|| games.first())
-        .cloned();
+    // Lazy per-section derived state (skip work for inactive settings panels)
+    let games_guard = games.read();
+    let preview_game = if cur_sec == SettingsSection::Interface {
+        games_guard
+            .iter()
+            .find(|g| g.cover_path.is_some())
+            .or_else(|| games_guard.first())
+            .cloned()
+    } else {
+        None
+    };
 
-    let running_games: Vec<Game> = games.iter().filter(|g| g.is_running).cloned().collect();
-    let running_summary = running_games
-        .iter()
-        .map(|g| format!("{} ({})", g.title, g.executable_name))
-        .collect::<Vec<_>>()
-        .join(", ");
-    let games_count = games.len();
-
-    let s_for_switch1 = settings.clone();
-    let s_for_switch2 = settings.clone();
-    let s_for_switch3 = settings.clone();
-    let s_for_auto_updates = settings.clone();
-    let s_for_lang = settings.clone();
-    let s_for_theme_sel = settings.clone();
-    let s_for_revert = settings.clone();
-    let s_for_restore = settings.clone();
-    let s_for_custom_surf = settings.clone();
-    let s_for_custom_surf_click = settings.clone();
-    let s_for_accent_pick = settings.clone();
-    let s_for_opacity = settings.clone();
-    let s_for_blur = settings.clone();
-    let s_for_radius = settings.clone();
-    let s_for_font = settings.clone();
-    let s_for_card = settings.clone();
-    let s_for_auto_covers = settings.clone();
-    let s_for_hide_tools = settings.clone();
-    let s_for_browse_dir = settings.clone();
-    let s_for_add_dir = settings.clone();
-    let s_for_add_dir_key = settings.clone();
-    let s_for_poll = settings.clone();
+    let (running_summary, has_running_games) = if cur_sec == SettingsSection::Monitor {
+        let summary = games_guard
+            .iter()
+            .filter(|g| g.is_running)
+            .map(|g| format!("{} ({})", g.title, g.executable_name))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let any = !summary.is_empty();
+        (summary, any)
+    } else {
+        (String::new(), false)
+    };
+    let games_count = games_guard.len();
+    drop(games_guard);
 
     let preview_width = ((iface.card_size_px as f64 * 0.84).round() as u32).clamp(132, 200);
     let preview_aspect = cover_aspect_to_css(&iface.cover_aspect);
@@ -118,6 +109,7 @@ pub fn SettingsView(
     };
 
     let sync_in_progress = cover_sync.as_ref().map(|c| c.in_progress).unwrap_or(false);
+    let cur_iface_for_btn = iface.clone();
 
     rsx! {
         div {
@@ -146,7 +138,7 @@ pub fn SettingsView(
                         r#type: "button",
                         class: if cur_sec == SettingsSection::Interface { "settings-nav-btn active" } else { "settings-nav-btn" },
                         onclick: {
-                            let cur_if = iface.clone();
+                            let cur_if = cur_iface_for_btn.clone();
                             move |_| {
                                 session_baseline.set(cur_if.clone());
                                 section.set(SettingsSection::Interface);
@@ -183,6 +175,14 @@ pub fn SettingsView(
 
                 section { class: "settings-panel", "aria-live": "polite",
                     if cur_sec == SettingsSection::General {
+                        {
+                            let s_for_switch1 = settings.clone();
+                            let s_for_switch2 = settings.clone();
+                            let s_for_switch3 = settings.clone();
+                            let s_for_auto_updates = settings.clone();
+                            let s_for_lang = settings.clone();
+                            let s_for_theme_sel = settings.clone();
+                            rsx! {
                         h2 { class: "settings-section-title", "Geral" }
 
                         div { class: "setting-row",
@@ -298,9 +298,23 @@ pub fn SettingsView(
                                 option { value: "auto", "Automático (Sistema Windows)" }
                             }
                         }
+                            }
+                        }
                     }
 
                     if cur_sec == SettingsSection::Interface {
+                        {
+                            let s_for_revert = settings.clone();
+                            let s_for_restore = settings.clone();
+                            let s_for_custom_surf = settings.clone();
+                            let s_for_custom_surf_click = settings.clone();
+                            let s_for_accent_pick = settings.clone();
+                            let s_for_opacity = settings.clone();
+                            let s_for_blur = settings.clone();
+                            let s_for_radius = settings.clone();
+                            let s_for_font = settings.clone();
+                            let s_for_card = settings.clone();
+                            rsx! {
                         div { class: "interface-studio",
                             div { class: "studio-header-row",
                                 div {
@@ -721,9 +735,18 @@ pub fn SettingsView(
                                 }
                             }
                         }
+                            }
+                        }
                     }
 
                     if cur_sec == SettingsSection::Games {
+                        {
+                            let s_for_auto_covers = settings.clone();
+                            let s_for_hide_tools = settings.clone();
+                            let s_for_browse_dir = settings.clone();
+                            let s_for_add_dir = settings.clone();
+                            let s_for_add_dir_key = settings.clone();
+                            rsx! {
                         h2 { class: "settings-section-title", "Jogos, Scanner e Capas em Alta Resolução" }
 
                         div { class: "setting-row",
@@ -857,17 +880,29 @@ pub fn SettingsView(
                                     r#type: "button",
                                     class: "glass-btn",
                                     onclick: move |_| {
-                                        if let Some(dir) = rfd::FileDialog::new()
-                                            .set_title("Selecionar pasta de jogos")
-                                            .pick_folder()
-                                        {
-                                            let path_str = dir.to_string_lossy().to_string();
-                                            let mut next = s_for_browse_dir.clone();
-                                            if !next.custom_scan_dirs.iter().any(|d| d.eq_ignore_ascii_case(&path_str)) {
-                                                next.custom_scan_dirs.push(path_str);
-                                                on_update_settings.call(next);
+                                        let s_for_browse_dir = s_for_browse_dir.clone();
+                                        spawn(async move {
+                                            let picked = tokio::task::spawn_blocking(|| {
+                                                rfd::FileDialog::new()
+                                                    .set_title("Selecionar pasta de jogos")
+                                                    .pick_folder()
+                                            })
+                                            .await
+                                            .ok()
+                                            .flatten();
+                                            if let Some(dir) = picked {
+                                                let path_str = dir.to_string_lossy().to_string();
+                                                let mut next = s_for_browse_dir;
+                                                if !next
+                                                    .custom_scan_dirs
+                                                    .iter()
+                                                    .any(|d| d.eq_ignore_ascii_case(&path_str))
+                                                {
+                                                    next.custom_scan_dirs.push(path_str);
+                                                    on_update_settings.call(next);
+                                                }
                                             }
-                                        }
+                                        });
                                     },
                                     Icon { name: "folder-plus", size: 15 }
                                     span { "Escolher Pasta" }
@@ -967,9 +1002,14 @@ pub fn SettingsView(
                                 span { if scanning { "Escaneando..." } else { "Escanear Agora" } }
                             }
                         }
+                            }
+                        }
                     }
 
                     if cur_sec == SettingsSection::Monitor {
+                        {
+                            let s_for_poll = settings.clone();
+                            rsx! {
                         h2 { class: "settings-section-title", "Contador de Horas em Segundo Plano" }
 
                         div { class: "setting-row",
@@ -1017,12 +1057,14 @@ pub fn SettingsView(
                             div { class: "setting-label",
                                 strong { "Sessões ativas agora" }
                                 span {
-                                    if !running_games.is_empty() {
+                                    if has_running_games {
                                         "{running_summary}"
                                     } else {
                                         "Nenhum jogo monitorado está em execução neste instante."
                                     }
                                 }
+                            }
+                        }
                             }
                         }
                     }

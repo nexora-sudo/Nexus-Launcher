@@ -1,8 +1,6 @@
 use crate::models::DiskInfo;
-use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
-use sysinfo::{DiskKind, Disks};
 use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, GetDiskFreeSpaceExW, GetDriveTypeW, GetLogicalDrives, GetVolumeInformationW,
@@ -10,8 +8,9 @@ use windows_sys::Win32::Storage::FileSystem::{
 };
 use windows_sys::Win32::System::IO::DeviceIoControl;
 use windows_sys::Win32::System::Ioctl::{
-    PropertyStandardQuery, StorageDeviceSeekPenaltyProperty, DEVICE_SEEK_PENALTY_DESCRIPTOR,
-    IOCTL_STORAGE_QUERY_PROPERTY, STORAGE_PROPERTY_QUERY,
+    PropertyStandardQuery, StorageDeviceSeekPenaltyProperty, StorageDeviceTrimProperty,
+    DEVICE_SEEK_PENALTY_DESCRIPTOR, DEVICE_TRIM_DESCRIPTOR, IOCTL_STORAGE_QUERY_PROPERTY,
+    STORAGE_PROPERTY_QUERY,
 };
 
 const DRIVE_REMOVABLE_TYPE: u32 = 2;
@@ -43,32 +42,56 @@ fn detect_ssd_via_ioctl(letter: char) -> Option<bool> {
             return None;
         }
 
-        let query = STORAGE_PROPERTY_QUERY {
+        // Primary: check mechanical seek penalty (false => SSD)
+        let seek_query = STORAGE_PROPERTY_QUERY {
             PropertyId: StorageDeviceSeekPenaltyProperty,
             QueryType: PropertyStandardQuery,
             AdditionalParameters: [0],
         };
-
-        let mut descriptor: DEVICE_SEEK_PENALTY_DESCRIPTOR = std::mem::zeroed();
+        let mut seek_desc: DEVICE_SEEK_PENALTY_DESCRIPTOR = std::mem::zeroed();
         let mut bytes_returned: u32 = 0;
 
         let ok = DeviceIoControl(
             handle,
             IOCTL_STORAGE_QUERY_PROPERTY,
-            &query as *const _ as *const std::ffi::c_void,
+            &seek_query as *const _ as *const std::ffi::c_void,
             std::mem::size_of::<STORAGE_PROPERTY_QUERY>() as u32,
-            &mut descriptor as *mut _ as *mut std::ffi::c_void,
+            &mut seek_desc as *mut _ as *mut std::ffi::c_void,
             std::mem::size_of::<DEVICE_SEEK_PENALTY_DESCRIPTOR>() as u32,
             &mut bytes_returned,
             std::ptr::null_mut(),
         );
 
+        if ok != 0
+            && bytes_returned >= std::mem::size_of::<DEVICE_SEEK_PENALTY_DESCRIPTOR>() as u32
+        {
+            CloseHandle(handle);
+            return Some(seek_desc.IncursSeekPenalty == 0);
+        }
+
+        // Secondary fallback on same handle: TRIM support property (enabled => SSD)
+        let trim_query = STORAGE_PROPERTY_QUERY {
+            PropertyId: StorageDeviceTrimProperty,
+            QueryType: PropertyStandardQuery,
+            AdditionalParameters: [0],
+        };
+        let mut trim_desc: DEVICE_TRIM_DESCRIPTOR = std::mem::zeroed();
+        let mut trim_bytes: u32 = 0;
+        let trim_ok = DeviceIoControl(
+            handle,
+            IOCTL_STORAGE_QUERY_PROPERTY,
+            &trim_query as *const _ as *const std::ffi::c_void,
+            std::mem::size_of::<STORAGE_PROPERTY_QUERY>() as u32,
+            &mut trim_desc as *mut _ as *mut std::ffi::c_void,
+            std::mem::size_of::<DEVICE_TRIM_DESCRIPTOR>() as u32,
+            &mut trim_bytes,
+            std::ptr::null_mut(),
+        );
+
         CloseHandle(handle);
 
-        if ok != 0 && bytes_returned >= std::mem::size_of::<DEVICE_SEEK_PENALTY_DESCRIPTOR>() as u32
-        {
-            // IncursSeekPenalty == 0 means no mechanical seek penalty -> SSD
-            Some(descriptor.IncursSeekPenalty == 0)
+        if trim_ok != 0 && trim_bytes >= std::mem::size_of::<DEVICE_TRIM_DESCRIPTOR>() as u32 {
+            Some(trim_desc.TrimEnabled != 0)
         } else {
             None
         }
@@ -99,19 +122,8 @@ fn read_volume_label(root: &str) -> String {
 }
 
 pub fn get_system_disks() -> Vec<DiskInfo> {
-    // Build sysinfo map as fallback for disk kind classification
-    let sys_disks = Disks::new_with_refreshed_list();
-    let mut sysinfo_kind_map: HashMap<char, DiskKind> = HashMap::new();
-    for d in sys_disks.list() {
-        if let Some(mount) = d.mount_point().to_str() {
-            if let Some(ch) = mount.chars().next() {
-                sysinfo_kind_map.insert(ch.to_ascii_uppercase(), d.kind());
-            }
-        }
-    }
-
     let bitmask = unsafe { GetLogicalDrives() };
-    let mut result = Vec::new();
+    let mut result = Vec::with_capacity(6);
 
     for i in 0..26u32 {
         if (bitmask & (1 << i)) == 0 {
@@ -164,11 +176,7 @@ pub fn get_system_disks() -> Vec<DiskInfo> {
                 "HD".to_string()
             }
         } else {
-            match sysinfo_kind_map.get(&letter) {
-                Some(DiskKind::SSD) => "SSD".to_string(),
-                Some(DiskKind::HDD) => "HD".to_string(),
-                _ => "SSD".to_string(),
-            }
+            "SSD".to_string()
         };
 
         let mut label = read_volume_label(&root);
